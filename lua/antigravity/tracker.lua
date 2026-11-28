@@ -3,6 +3,8 @@
 
 local uv = vim.uv or vim.loop
 local config = require("antigravity.config")
+local workspace = require("antigravity.workspace")
+local windows = vim.fn.has("win32") == 1
 
 local M = {}
 
@@ -12,28 +14,22 @@ local AUGROUP = vim.api.nvim_create_augroup("AntigravityTracker", { clear = true
 ---@class AntigravityTrackedFile
 ---@field path string Normalized absolute path
 ---@field baseline? string Original file content before Antigravity modified it (nil if newly created)
----@field baseline_known boolean Whether baseline was captured (false if unknown)
 ---@field existed_before boolean Whether file existed before Antigravity touched it
 ---@field current_text? string Latest known disk/buffer content
 ---@field status "modified"|"created"|"deleted"|"unchanged"
 ---@field added integer
 ---@field removed integer
 ---@field hunks table[]
----@field touched_by_agent boolean
 ---@field accepted boolean
 ---@field updated_at integer
+---@field workspace? table Workspace used to verify this path
+---@field written? table Verified disk and buffer state after the client's last write
 
 ---@type table<string, AntigravityTrackedFile>
 M.files = {}
 
 ---@type integer
 M.session_start_time = os.time()
-
----@type table<string, { text: string, mtime: integer }>
-M._pre_turn_snapshots = {}
-
----@type string[]
-M._self_written_paths = {}
 
 ---@type fun()[]
 M._listeners = {}
@@ -48,60 +44,175 @@ function M.normalize_path(path)
     return ""
   end
   local abs = vim.fn.fnamemodify(path, ":p")
-  local real = uv.fs_realpath(abs)
-  return real or abs
+  local resolved = uv.fs_realpath(abs) or abs
+  return windows and resolved:gsub("\\", "/") or resolved
+end
+
+local function same_time(a, b)
+  return a.sec == b.sec and a.nsec == b.nsec
+end
+
+local function same_file(a, b)
+  return a.dev == b.dev and a.ino == b.ino
+end
+
+local function same_stat(a, b)
+  return a and b and same_file(a, b) and a.type == b.type and a.mode == b.mode and a.nlink == b.nlink
+    and a.size == b.size and same_time(a.mtime, b.mtime) and same_time(a.ctime, b.ctime)
+end
+
+local function same_disk(a, b)
+  return a.text == b.text and ((not a.stat and not b.stat) or same_stat(a.stat, b.stat))
+end
+
+-- An empty snapshot means the file is absent. An error must never stand in for it.
+local function disk_snapshot(path, scope)
+  if scope then
+    local resolved, err = workspace.resolve(scope, path)
+    if resolved ~= path then
+      return nil, err or "The workspace file path changed"
+    end
+  end
+  local stat, stat_err, code = uv.fs_lstat(path)
+  if not stat then
+    if code == "ENOENT" then
+      return {}
+    end
+    return nil, stat_err
+  end
+  if stat.type ~= "file" or (scope and stat.nlink > 1) then
+    return nil, "Expected a regular file"
+  end
+
+  local flags = (uv.constants.O_NOFOLLOW or 0) + (uv.constants.O_NONBLOCK or 0)
+  local fd, open_err = uv.fs_open(path, flags, 0)
+  if not fd then
+    return nil, open_err
+  end
+  if not same_stat(stat, uv.fs_fstat(fd)) then
+    uv.fs_close(fd)
+    return nil, "The file changed while opening it"
+  end
+  local data, read_err = uv.fs_read(fd, stat.size, 0)
+  local after = uv.fs_fstat(fd)
+  uv.fs_close(fd)
+  if data == nil then
+    return nil, read_err
+  end
+  if #data ~= stat.size or not same_stat(stat, after) or not same_stat(stat, uv.fs_lstat(path)) then
+    return nil, "The file changed while reading it"
+  end
+  if scope and workspace.resolve(scope, path) ~= path then
+    return nil, "The workspace file path changed"
+  end
+  return { text = data, stat = after }
 end
 
 ---@param path string
 ---@return string?
 function M.read_disk(path)
-  local fd = uv.fs_open(path, "r", 438)
-  if not fd then
-    return nil
-  end
-  local stat = uv.fs_fstat(fd)
-  if not stat then
-    uv.fs_close(fd)
-    return nil
-  end
-  local data = uv.fs_read(fd, stat.size, 0)
-  uv.fs_close(fd)
-  return data
+  local disk = disk_snapshot(M.normalize_path(path))
+  return disk and disk.text
 end
 
----@param path string
----@param content string
----@return boolean, string?
-function M.write_disk(path, content)
-  local parent = vim.fn.fnamemodify(path, ":h")
-  if parent ~= "" and vim.fn.isdirectory(parent) == 0 then
-    vim.fn.mkdir(parent, "p")
+local function check_disk(path, scope, expected)
+  local current, err = disk_snapshot(path, scope)
+  if current and expected and not same_disk(current, expected) then
+    return nil, "Conflict: the file changed on disk"
   end
-  local fd, err = uv.fs_open(path, "w", 438)
-  if not fd then
+  return current, err
+end
+
+---Replace a file only after the full contents are staged and its version is rechecked.
+function M.write_disk(path, content, scope, expected)
+  local before, err = check_disk(path, scope, expected)
+  if not before then
     return false, err
   end
-  local ok, werr = uv.fs_write(fd, content, 0)
-  uv.fs_close(fd)
-  if not ok then
-    return false, werr
+  if before.stat and not uv.fs_access(path, "W") then
+    return false, "The file is not writable"
+  end
+  local parent = vim.fn.fnamemodify(path, ":h")
+  if vim.fn.isdirectory(parent) == 0 then
+    local made, mkdir_err = pcall(vim.fn.mkdir, parent, "p")
+    if not made then
+      return false, mkdir_err
+    end
+  end
+  if scope and workspace.resolve(scope, path) ~= path then
+    return false, "The workspace file path changed"
+  end
+
+  local fd, tmp = uv.fs_mkstemp(parent .. "/.antigravity-XXXXXX")
+  if not fd then
+    return false, tmp
+  end
+  local written, write_err = uv.fs_write(fd, content, 0)
+  local ready = written == #content
+  if ready and before.stat then
+    ready, write_err = uv.fs_fchmod(fd, before.stat.mode % 512)
+  end
+  if ready then
+    ready, write_err = uv.fs_fsync(fd)
+  end
+  local staged = ready and uv.fs_fstat(fd)
+  local closed, close_err = uv.fs_close(fd)
+  if not staged or not closed then
+    uv.fs_unlink(tmp)
+    return false, write_err or close_err or "Could not stage the complete file"
+  end
+
+  local committed, commit_err
+  local attempts = windows and 6 or 1
+  for attempt = 1, attempts do
+    -- shortcut: pathname APIs leave a race after revalidation, use handle-relative operations if a local sandbox is required.
+    local current
+    current, commit_err = check_disk(path, scope, before)
+    if not current then
+      break
+    end
+    local code
+    if before.stat then
+      committed, commit_err, code = uv.fs_rename(tmp, path)
+    else
+      committed, commit_err, code = uv.fs_link(tmp, path)
+    end
+    if committed or attempt == attempts or (code ~= "EPERM" and code ~= "EACCES" and code ~= "EBUSY") then
+      break
+    end
+    uv.sleep(20 * 2 ^ (attempt - 1))
+  end
+  if not committed or not before.stat then
+    uv.fs_unlink(tmp)
+  end
+  if not committed then
+    return false, commit_err
+  end
+
+  local after = disk_snapshot(path, scope)
+  if after and after.stat and after.text == content and same_file(staged, after.stat) then
+    return true, nil, after
   end
   return true
+end
+
+local function open_buffers(path)
+  local buffers = {}
+  for _, bufnr in ipairs(vim.api.nvim_list_bufs()) do
+    if vim.api.nvim_buf_is_loaded(bufnr) and vim.bo[bufnr].buftype == "" then
+      local name = vim.api.nvim_buf_get_name(bufnr)
+      if name ~= "" and M.normalize_path(name) == path then
+        buffers[#buffers + 1] = bufnr
+      end
+    end
+  end
+  return buffers
 end
 
 ---@param path string
 ---@return integer?
 function M.find_open_buffer(path)
-  local target = M.normalize_path(path)
-  for _, bufnr in ipairs(vim.api.nvim_list_bufs()) do
-    if vim.api.nvim_buf_is_loaded(bufnr) and vim.bo[bufnr].buftype == "" then
-      local name = vim.api.nvim_buf_get_name(bufnr)
-      if name ~= "" and M.normalize_path(name) == target then
-        return bufnr
-      end
-    end
-  end
-  return nil
+  return open_buffers(M.normalize_path(path))[1]
 end
 
 ---@param bufnr integer
@@ -217,66 +328,22 @@ local function try_git_baseline(path)
   return nil
 end
 
----Ensure a baseline snapshot is recorded for `path` BEFORE modification if possible.
----@param path string
----@param explicit_before? string
-function M.capture_baseline(path, explicit_before)
-  if not config.options.tracker.enabled then
-    return
-  end
-  local norm = M.normalize_path(path)
-  if norm == "" then
-    return
-  end
-
-  local existing = M.files[norm]
-  if existing and existing.baseline_known and not existing.accepted then
-    return
-  end
-
-  local baseline = explicit_before
-  local existed = false
-
-  if baseline ~= nil then
-    existed = true
-  else
-    -- Prefer pre-turn snapshot, then open buffer, then disk
-    local snap = M._pre_turn_snapshots[norm]
-    if snap then
-      baseline = snap.text
-      existed = true
-    else
-      local bufnr = M.find_open_buffer(norm)
-      if bufnr then
-        baseline = M.get_buffer_text(bufnr)
-        existed = true
-      else
-        local disk = M.read_disk(norm)
-        if disk ~= nil then
-          baseline = disk
-          existed = true
-        else
-          baseline = ""
-          existed = false
-        end
-      end
-    end
-  end
-
-  M.files[norm] = {
-    path = norm,
-    baseline = baseline,
-    baseline_known = true,
-    existed_before = existed,
+local function capture_baseline(path, baseline, scope)
+  local entry = {
+    path = path,
+    baseline = baseline or "",
+    existed_before = baseline ~= nil,
     current_text = baseline,
     status = "unchanged",
     added = 0,
     removed = 0,
     hunks = {},
-    touched_by_agent = false,
     accepted = false,
     updated_at = os.time(),
+    workspace = scope,
   }
+  M.files[path] = entry
+  return entry
 end
 
 ---Apply diff signs and virtual lines to an open buffer for a tracked file.
@@ -348,7 +415,7 @@ end
 
 ---Recompute diff status for a tracked file against current disk/buffer state.
 ---@param path string
----@param opts? { reload_buffer?: boolean, current_text?: string }
+---@param opts? { buffer_ticks?: table, current_text?: string, disk?: table }
 function M.refresh_file(path, opts)
   opts = opts or {}
   local norm = M.normalize_path(path)
@@ -357,50 +424,36 @@ function M.refresh_file(path, opts)
     return
   end
 
+  local disk = opts.disk or disk_snapshot(norm, entry.workspace)
+  if not disk then
+    return
+  end
   local bufnr = M.find_open_buffer(norm)
-  if bufnr and opts.reload_buffer and config.options.tracker.auto_reload and not vim.bo[bufnr].modified then
+  local tick = bufnr and opts.buffer_ticks and opts.buffer_ticks[bufnr]
+  if tick and config.options.tracker.auto_reload and not vim.bo[bufnr].modified
+      and vim.api.nvim_buf_get_changedtick(bufnr) == tick then
     pcall(vim.cmd, "silent! checktime " .. bufnr)
   end
 
-  local current = opts.current_text
-  if current == nil then
-    if bufnr and vim.bo[bufnr].modified then
+  local current = disk.text
+  if not opts.disk then
+    if opts.current_text ~= nil then
+      current = opts.current_text
+    elseif bufnr and vim.bo[bufnr].modified then
       current = M.get_buffer_text(bufnr)
-    else
-      current = M.read_disk(norm)
     end
   end
 
+  entry.current_text = current or ""
   if current == nil then
-    if entry.existed_before then
-      entry.status = "deleted"
-      entry.current_text = ""
-      local added, removed, hunks = compute_diff_stats(entry.baseline or "", "")
-      entry.added = added
-      entry.removed = removed
-      entry.hunks = hunks
-    else
-      entry.status = "unchanged"
-      entry.added = 0
-      entry.removed = 0
-      entry.hunks = {}
-    end
+    entry.status = entry.existed_before and "deleted" or "unchanged"
+  elseif not entry.existed_before then
+    entry.status = "created"
   else
-    entry.current_text = current
-    if not entry.existed_before then
-      entry.status = current == "" and "unchanged" or "created"
-    elseif current == (entry.baseline or "") then
-      entry.status = "unchanged"
-    else
-      entry.status = "modified"
-    end
-    local added, removed, hunks = compute_diff_stats(entry.baseline or "", current)
-    entry.added = added
-    entry.removed = removed
-    entry.hunks = hunks
+    entry.status = current == entry.baseline and "unchanged" or "modified"
   end
+  entry.added, entry.removed, entry.hunks = compute_diff_stats(entry.baseline or "", entry.current_text)
 
-  entry.touched_by_agent = true
   entry.updated_at = os.time()
 
   if bufnr then
@@ -409,128 +462,189 @@ function M.refresh_file(path, opts)
   M._emit_change()
 end
 
----Called when Antigravity writes a file via ACP `fs/write_text_file`.
----@param path string
----@param content string
----@return boolean ok, string? err
-function M.apply_agent_write(path, content)
-  local norm = M.normalize_path(path)
-  M.capture_baseline(norm)
-
-  local ok, err = M.write_disk(norm, content)
-  if not ok then
-    return false, err
+local function file_state(scope, path)
+  local disk, err = disk_snapshot(path, scope)
+  if not disk then
+    return nil, err
   end
-
-  -- If open in a buffer, update buffer contents cleanly
-  local bufnr = M.find_open_buffer(norm)
-  if bufnr then
-    local lines = split_lines(content)
-    if #lines == 0 then
-      lines = { "" }
-    end
-    local view = nil
-    local win = vim.fn.bufwinid(bufnr)
-    if win ~= -1 then
-      vim.api.nvim_win_call(win, function()
-        view = vim.fn.winsaveview()
-      end)
-    end
-    local was_modifiable = vim.bo[bufnr].modifiable
-    vim.bo[bufnr].modifiable = true
-    vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, lines)
-    vim.bo[bufnr].modifiable = was_modifiable
-    if not vim.bo[bufnr].modified then
-      pcall(vim.cmd, "silent! checktime " .. bufnr)
-    else
-      -- Keep buffer synced cleanly with disk
-      pcall(vim.api.nvim_buf_call, bufnr, function()
-        vim.cmd("silent! edit!")
-      end)
-    end
-    if win ~= -1 and view then
-      vim.api.nvim_win_call(win, function()
-        pcall(vim.fn.winrestview, view)
-      end)
-    end
+  local buffers = {}
+  for _, bufnr in ipairs(open_buffers(path)) do
+    buffers[bufnr] = vim.api.nvim_buf_get_changedtick(bufnr)
   end
-
-  M.refresh_file(norm, { current_text = content })
-  return true
+  return { disk = disk, buffers = buffers }
 end
 
----Record a file path observed in an ACP `tool_call` or `tool_call_update` event.
----@param path string
----@param opts? { old_text?: string, new_text?: string, is_completed?: boolean }
-function M.observe_agent_path(path, opts)
-  if not config.options.tracker.enabled or not path or path == "" then
-    return
+local function remember(scope, path, state)
+  if scope.observations[path] == nil then
+    scope.observations[path] = state and { initial = state.disk, expected = state } or false
   end
-  opts = opts or {}
-  local norm = M.normalize_path(path)
-  if norm == "" then
-    return
-  end
+  return scope.observations[path]
+end
 
-  if not M.files[norm] or not M.files[norm].baseline_known then
-    M.capture_baseline(norm, opts.old_text)
+function M.read_agent_file(scope, path)
+  local current, err = file_state(scope, path)
+  if not current then
+    return nil, err
   end
+  remember(scope, path, current)
+  local buffer_text
+  for bufnr in pairs(current.buffers) do
+    if vim.bo[bufnr].modified then
+      local text = M.get_buffer_text(bufnr)
+      if buffer_text and buffer_text ~= text then
+        return nil, "Conflict: open buffers have different unsaved contents"
+      end
+      buffer_text = text
+    end
+  end
+  local bufnr = next(current.buffers)
+  return buffer_text or current.disk.text or (bufnr and M.get_buffer_text(bufnr))
+end
 
-  if opts.is_completed or opts.new_text ~= nil then
-    M.refresh_file(norm, {
-      reload_buffer = true,
-      current_text = opts.new_text,
-    })
-  else
-    -- Mark as watched so end_turn() will check it even if no final diff payload arrives
-    M.files[norm].touched_by_agent = true
+local function buffer_conflict(buffers, expected)
+  for bufnr, tick in pairs(buffers) do
+    if vim.bo[bufnr].modified then
+      return "Conflict: the file has unsaved buffer changes"
+    end
+    if expected and expected[bufnr] and expected[bufnr] ~= tick then
+      return "Conflict: the buffer changed since it was observed"
+    end
   end
 end
 
----Snapshot all currently loaded buffers and tracked paths before an agent turn begins.
-function M.begin_turn()
-  if not config.options.tracker.enabled then
-    return
-  end
-  M._pre_turn_snapshots = {}
-  for _, bufnr in ipairs(vim.api.nvim_list_bufs()) do
-    if vim.api.nvim_buf_is_loaded(bufnr) and vim.bo[bufnr].buftype == "" then
-      local name = vim.api.nvim_buf_get_name(bufnr)
-      if name ~= "" then
-        local norm = M.normalize_path(name)
-        local disk = M.read_disk(norm)
-        local stat = uv.fs_stat(norm)
-        M._pre_turn_snapshots[norm] = {
-          text = disk or M.get_buffer_text(bufnr),
-          mtime = stat and stat.mtime and stat.mtime.sec or 0,
-        }
+local function sync_buffers(scope, path, buffers, deleted)
+  for bufnr, tick in pairs(buffers) do
+    if vim.api.nvim_buf_is_loaded(bufnr) and not vim.bo[bufnr].modified
+        and vim.api.nvim_buf_get_changedtick(bufnr) == tick
+        and workspace.resolve(scope, vim.api.nvim_buf_get_name(bufnr)) == path then
+      local ok, err
+      if deleted then
+        ok, err = pcall(vim.api.nvim_buf_delete, bufnr, {})
+      else
+        ok, err = pcall(vim.api.nvim_buf_call, bufnr, function()
+          local view = vim.fn.winsaveview()
+          vim.cmd("silent noautocmd keepalt keepjumps edit")
+          vim.fn.winrestview(view)
+        end)
+        if ok then
+          buffers[bufnr] = vim.api.nvim_buf_get_changedtick(bufnr)
+        end
+      end
+      if not ok then
+        vim.notify("Antigravity: disk updated, but could not refresh the buffer: " .. tostring(err), vim.log.levels.WARN)
       end
     end
   end
 end
 
----Check all pre-turn open buffers and all agent-touched files after a turn ends.
-function M.end_turn()
+---Called when Antigravity writes a file via ACP `fs/write_text_file`.
+function M.apply_agent_write(scope, path, content)
+  local current, err = file_state(scope, path)
+  if not current then
+    return false, err
+  end
+  local observed = remember(scope, path, current)
+  if not observed then
+    return false, "Conflict: the original file version could not be read"
+  end
+  local conflict = buffer_conflict(current.buffers, observed.expected.buffers)
+  if conflict then
+    return false, conflict
+  end
+  if not same_disk(current.disk, observed.expected.disk) then
+    return false, "Conflict: the file changed on disk"
+  end
+  if current.disk.text == content then
+    return true
+  end
+
+  local ok, write_err, after = M.write_disk(path, content, scope, current.disk)
+  if not ok then
+    return false, write_err
+  end
+  if not after then
+    vim.notify("Antigravity: the file changed immediately after writing. Automatic revert is unavailable.", vim.log.levels.WARN)
+    return true
+  end
+
+  sync_buffers(scope, path, current.buffers)
+  observed.expected = { disk = after, buffers = current.buffers }
+  if config.options.tracker.enabled then
+    local entry = M.files[path]
+    if not entry or entry.accepted or not entry.written or not same_disk(entry.written.disk, current.disk) then
+      entry = capture_baseline(path, current.disk.text, scope)
+    end
+    entry.written = observed.expected
+    M.refresh_file(path, { disk = after })
+  end
+  return true
+end
+
+---Record a file path observed in an ACP `tool_call` or `tool_call_update` event.
+function M.observe_agent_path(scope, path, opts)
+  local previous = scope.observations[path]
+  local observed = previous
+  if observed == nil then
+    observed = remember(scope, path, file_state(scope, path))
+  end
+  if not observed or not config.options.tracker.enabled then
+    return
+  end
+  local entry = M.files[path]
+  if not entry then
+    local baseline = observed.initial.text
+    if previous == nil and opts.is_completed and type(opts.old_text) == "string" then
+      baseline = opts.old_text
+    end
+    entry = capture_baseline(path, baseline, scope)
+  end
+  if opts.is_completed then
+    local disk = disk_snapshot(path, scope)
+    if disk then
+      M.refresh_file(path, { disk = disk, buffer_ticks = observed.expected.buffers })
+    end
+  end
+end
+
+---Capture disk and editor versions even when visual change tracking is disabled.
+function M.begin_turn(scope)
+  workspace.reset_observations(scope)
+  local function watch(name)
+    local path = workspace.resolve(scope, name, true)
+    if path and scope.observations[path] == nil then
+      local disk = disk_snapshot(path, scope)
+      remember(scope, path, disk and { disk = disk, buffers = {} })
+    end
+    return path and scope.observations[path]
+  end
+  for _, bufnr in ipairs(vim.api.nvim_list_bufs()) do
+    if vim.api.nvim_buf_is_loaded(bufnr) and vim.bo[bufnr].buftype == "" then
+      local observed = watch(vim.api.nvim_buf_get_name(bufnr))
+      if observed then
+        observed.expected.buffers[bufnr] = vim.api.nvim_buf_get_changedtick(bufnr)
+      end
+    end
+  end
+  for path in pairs(M.files) do
+    watch(path)
+  end
+end
+
+---Refresh the display from disk without advancing the trusted write versions.
+function M.end_turn(scope)
   if not config.options.tracker.enabled then
     return
   end
-
-  -- Check open buffers that changed on disk during the turn
-  for norm, snap in pairs(M._pre_turn_snapshots) do
-    local disk = M.read_disk(norm)
-    if disk ~= nil and disk ~= snap.text then
-      M.capture_baseline(norm, snap.text)
-      M.refresh_file(norm, { reload_buffer = true, current_text = disk })
-    elseif disk == nil and snap.text ~= "" then
-      M.capture_baseline(norm, snap.text)
-      M.refresh_file(norm, { reload_buffer = false })
-    end
-  end
-
-  -- Refresh all files touched by tool calls (including unopened ones!)
-  for norm, entry in pairs(M.files) do
-    if entry.touched_by_agent then
-      M.refresh_file(norm, { reload_buffer = true })
+  for path, observed in pairs(scope.observations) do
+    local disk = observed and disk_snapshot(path, scope)
+    if disk then
+      local entry = M.files[path]
+      if disk.text ~= observed.initial.text and (not entry or entry.accepted) then
+        entry = capture_baseline(path, observed.initial.text, scope)
+      end
+      if entry then
+        M.refresh_file(path, { disk = disk, buffer_ticks = observed.expected.buffers })
+      end
     end
   end
 end
@@ -554,7 +668,7 @@ function M.on_buffer_open(bufnr)
   local entry = M.files[norm]
 
   if entry then
-    M.refresh_file(norm, { reload_buffer = false })
+    M.refresh_file(norm)
     return
   end
 
@@ -570,21 +684,8 @@ function M.on_buffer_open(bufnr)
     if git_base ~= nil then
       local current = M.get_buffer_text(bufnr)
       if current ~= git_base then
-        M.files[norm] = {
-          path = norm,
-          baseline = git_base,
-          baseline_known = true,
-          existed_before = true,
-          current_text = current,
-          status = "modified",
-          added = 0,
-          removed = 0,
-          hunks = {},
-          touched_by_agent = true,
-          accepted = false,
-          updated_at = os.time(),
-        }
-        M.refresh_file(norm, { reload_buffer = false, current_text = current })
+        capture_baseline(norm, git_base)
+        M.refresh_file(norm, { current_text = current })
       end
     end
   end
@@ -638,38 +739,54 @@ end
 ---@param path string
 ---@return boolean ok, string? err
 function M.revert(path)
-  local norm = M.normalize_path(path)
-  local entry = M.files[norm]
-  if not entry or not entry.baseline_known then
+  local absolute = vim.fn.fnamemodify(path, ":p")
+  if windows then
+    absolute = absolute:gsub("\\", "/")
+  end
+  local entry = M.files[absolute] or M.files[M.normalize_path(path)]
+  if not entry then
     return false, "No baseline recorded for " .. path
   end
-
-  if not entry.existed_before then
-    -- Delete newly created file
-    local bufnr = M.find_open_buffer(norm)
-    if bufnr then
-      vim.api.nvim_buf_clear_namespace(bufnr, NS, 0, -1)
-      pcall(vim.api.nvim_buf_delete, bufnr, { force = true })
-    end
-    uv.fs_unlink(norm)
-    M.files[norm] = nil
-    M._emit_change()
-    return true
+  if not entry.written then
+    return false, "No verified Antigravity write to revert for " .. path
   end
 
-  local ok, err = M.write_disk(norm, entry.baseline or "")
-  if not ok then
+  local norm = entry.path
+  local current, err = file_state(entry.workspace, norm)
+  if not current then
     return false, err
   end
-
-  local bufnr = M.find_open_buffer(norm)
-  if bufnr then
-    vim.api.nvim_buf_clear_namespace(bufnr, NS, 0, -1)
-    pcall(vim.api.nvim_buf_call, bufnr, function()
-      vim.cmd("silent! edit!")
-    end)
+  local conflict = buffer_conflict(current.buffers, entry.written.buffers)
+  if conflict then
+    return false, conflict
+  end
+  if not same_disk(current.disk, entry.written.disk) then
+    return false, "Conflict: the file changed on disk since Antigravity wrote it"
   end
 
+  if entry.existed_before then
+    local ok, write_err, after = M.write_disk(norm, entry.baseline, entry.workspace, current.disk)
+    if not ok then
+      return false, write_err
+    end
+    if after then
+      sync_buffers(entry.workspace, norm, current.buffers)
+    else
+      vim.notify("Antigravity: the file changed again immediately after reverting.", vim.log.levels.WARN)
+    end
+  else
+    local ok, unlink_err = uv.fs_unlink(norm)
+    if not ok then
+      return false, unlink_err
+    end
+    sync_buffers(entry.workspace, norm, current.buffers, true)
+  end
+
+  for bufnr in pairs(current.buffers) do
+    if vim.api.nvim_buf_is_valid(bufnr) then
+      vim.api.nvim_buf_clear_namespace(bufnr, NS, 0, -1)
+    end
+  end
   M.files[norm] = nil
   M._emit_change()
   return true

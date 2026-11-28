@@ -57,6 +57,9 @@ end
 
 local function handle_prompt(req_id, params)
   local sid = params.sessionId
+  local function fail(message)
+    send({ jsonrpc = "2.0", id = req_id, error = { code = -32000, message = message } })
+  end
   local prompt_text = ""
   for _, block in ipairs(params.prompt or {}) do
     if block.type == "text" and block.text then
@@ -96,7 +99,11 @@ local function handle_prompt(req_id, params)
     })
 
     send_request("fs/read_text_file", { sessionId = sid, path = open_path }, function(err, res)
-      local original = (res and res.content) or ""
+      if err then
+        fail(err.message)
+        return
+      end
+      local original = res.content
       send({
         jsonrpc = "2.0",
         method = "session/update",
@@ -122,18 +129,31 @@ local function handle_prompt(req_id, params)
           { optionId = "allow_once", name = "Allow once", kind = "allow_once" },
           { optionId = "reject_once", name = "Reject", kind = "reject_once" },
         },
-      }, function()
+      }, function(permission_err, permission)
+        if permission_err or not permission or not permission.outcome
+            or permission.outcome.optionId ~= "allow_once" then
+          fail(permission_err and permission_err.message or "File edit permission was declined")
+          return
+        end
         local new_open = original .. "-- added by antigravity\n"
         send_request("fs/write_text_file", {
           sessionId = sid,
           path = open_path,
           content = new_open,
-        }, function()
+        }, function(open_err)
+          if open_err then
+            fail(open_err.message)
+            return
+          end
           send_request("fs/write_text_file", {
             sessionId = sid,
             path = closed_path,
             content = "local x = 1\nlocal y = 2\n",
-          }, function()
+          }, function(closed_err)
+            if closed_err then
+              fail(closed_err.message)
+              return
+            end
             send({
               jsonrpc = "2.0",
               method = "session/update",

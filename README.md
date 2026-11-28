@@ -121,7 +121,7 @@ return {
     default_mode = nil,
 
     -- Permission policy for `session/request_permission`:
-    --   false   -> always prompt user in Neovim
+    --   false   -> prompt in Neovim, or cancel when no prompt is available
     --   "edits" -> auto-approve file read/edit tool calls, prompt for shell/other
     --   true    -> auto-approve all tool calls
     auto_approve = false,
@@ -220,7 +220,7 @@ require("lualine").setup({
 | `extra_args` | `string[]` | `{}` | Extra CLI flags appended to `cmd` (e.g. `{ "--sandbox" }`, `{ "--agent", "<name>" }`). |
 | `default_model` | `string \| nil` | `nil` | Model ID or alias applied right after `session/new`. |
 | `default_mode` | `string \| nil` | `nil` | Mode ID applied right after `session/new` (e.g. `"auto"`, `"accept-edits"`, `"plan"`). |
-| `auto_approve` | `boolean \| "edits"` | `false` | `false` prompts for all permissions; `"edits"` auto-approves `read`/`edit`; `true` auto-approves all. |
+| `auto_approve` | `boolean \| "edits"` | `false` | `false` requires a prompt. `"edits"` can auto-approve `read` and `edit`. `true` can auto-approve any tool call. |
 | `rpc_timeout_ms` | `integer` | `30000` | Timeout in milliseconds for control JSON-RPC calls. |
 
 ### `ui` Options
@@ -250,7 +250,7 @@ require("lualine").setup({
 | Option | Type | Default | Description |
 |---|---|---|---|
 | `tracker.enabled` | `boolean` | `true` | Enable tracking changes across open and newly-opened files. |
-| `tracker.auto_reload` | `boolean` | `true` | Auto-reload unmodified open buffers (`checktime`) after agent edits. |
+| `tracker.auto_reload` | `boolean` | `true` | Check for disk changes from external agent tools in unchanged open buffers. |
 | `tracker.signs` | `boolean` | `true` | Render `+`/`~`/`-` gutter signs and line highlights in tracked buffers. |
 | `tracker.virtual_deleted_lines` | `boolean` | `true` | Display removed lines as virtual lines via extmarks. |
 | `tracker.track_new_files` | `boolean` | `true` | Attach diff tracking when files modified earlier are opened later (`BufReadPost`/`BufEnter`). |
@@ -320,7 +320,7 @@ All highlight groups are defined with `default = true`, so you can override them
 | `:AntigravityChanges` | None | Toggle the tracked changes overview drawer. |
 | `:AntigravityDiff [path]` | Optional file path (file-completed) | Open a 2-pane `vimdiff` tab comparing Antigravity's pre-edit baseline vs current file. |
 | `:AntigravityAccept [path\|all]` | Optional path or `all` | Accept changes and clear diff signs for `[path]`, current buffer, or `all` files. |
-| `:AntigravityRevert [path]` | Optional file path (file-completed) | Revert `[path]` (or current buffer) back to its pre-Antigravity baseline (deletes newly created files). |
+| `:AntigravityRevert [path]` | Optional file path (file-completed) | Restore the baseline of a verified ACP write if the file and buffer are unchanged since that write. Removes files created by that write. |
 | `:AntigravitySessions` | None | List saved ACP sessions for the current workspace and resume one. |
 | `:AntigravityNew` | None | Start a fresh ACP session and clear the transcript. |
 | `:AntigravityCancel` | None | Cancel the currently streaming response turn (`session/cancel`). |
@@ -411,6 +411,27 @@ Include these tokens anywhere in your prompt (with `<C-x><C-o>` completion):
 | `y` | Allow (`allow_once` / `allow_always`) |
 | `n` | Reject (`reject_once` / `reject_always`) |
 | `q` / `<Esc>` | Cancel request |
+
+Automatic approval selects an explicit `allow_once` or `allow_always` option.
+Requests that require a prompt are cancelled when the prompt is unavailable.
+
+### ACP File Access and Edit Conflicts
+
+ACP file requests are checked against the active session and the canonical working
+directory captured when Antigravity connects. Relative paths resolve from that
+directory even after `:cd`. Parent traversal, links outside the workspace,
+special files and multiply linked files are refused independently of the permission
+policy. The `agy` process and its shell tools run under their own OS permissions.
+
+ACP reads can include unsaved editor text. Writes stop if a matching buffer has
+unsaved changes or if the buffer or disk version has changed since the turn began
+or the file was first observed. These checks also run with tracking disabled.
+File contents are staged before replacement. Creating an ACP file requires
+hard-link support on the workspace filesystem.
+
+`:AntigravityRevert` uses the exact disk contents saved before a verified ACP
+write. If a later buffer or disk edit conflicts, revert leaves the file and buffer
+intact. Changes inferred from external tools or Git are available for diff review.
 
 ---
 

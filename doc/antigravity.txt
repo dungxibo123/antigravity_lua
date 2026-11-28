@@ -48,15 +48,21 @@ Slash commands (`/model`, `/mode`, `/changes`, `/diff`, `/sessions`, `/new`,
 ==============================================================================
 4. CHANGE TRACKING                                       *antigravity-tracker*
 
-Antigravity reads unsaved buffers via `fs/read_text_file` and writes files
-either via `fs/write_text_file` or agent tools. Before edits occur,
-baselines are captured so open buffers auto-reload with diff signs (`+`/`~`/`-`)
-and unopened files show their diff markers as soon as you open them.
+ACP file requests are limited to the active session's canonical workspace.
+Reads can include unsaved buffer text. Writes refuse dirty buffers and detect
+changes to the buffer or disk since the file was first observed in the turn.
+
+`:AntigravityRevert` restores exact disk contents from a verified ACP write
+when the file and buffer still match the recorded version. Changes from other
+agent tools or Git may still appear in the diff view.
 
 ==============================================================================
 5. CONFIGURATION                                          *antigravity-config*
 
 Call `require("antigravity").setup({ ... })` to customize `cmd`, `auto_approve`,
 `ui`, `context`, `tracker`, and `keymaps`.
+
+Automatic approval requires an explicit allow option. Permission requests
+that require a prompt are cancelled if no prompt is available.
 
 vim:tw=78:ts=8:ft=help:norl:

@@ -4,8 +4,10 @@
 local AcpClient = require("antigravity.acp")
 local config = require("antigravity.config")
 local tracker = require("antigravity.tracker")
+local workspace = require("antigravity.workspace")
 
 local M = {}
+local active_workspace
 
 ---@class AntigravityModelInfo
 ---@field id string
@@ -86,6 +88,17 @@ end
 ---@param handler fun(params: table, reply: fun(result?: any, err?: table))
 function M.set_permission_handler(handler)
   M._permission_handler = handler
+end
+
+local function session_matches(scope, params)
+  return scope and scope == active_workspace and type(params) == "table"
+    and type(M.state.session_id) == "string" and M.state.session_id ~= ""
+    and params.sessionId == M.state.session_id
+end
+
+local function activate_session(session_id)
+  M.state.session_id = session_id
+  workspace.reset_observations(active_workspace)
 end
 
 ---Extract models, modes, and configOptions from ACP session/new, session/load, or config_option_update payloads.
@@ -183,13 +196,17 @@ function M._ingest_session_metadata(payload)
 end
 
 ---Extract file paths and diffs from ACP tool_call / tool_call_update payloads so the tracker watches them.
----@param update table
----@param is_completed boolean
-local function track_tool_call_files(update, is_completed)
+local function track_tool_call_files(scope, update, is_completed)
+  local function observe(path, opts)
+    local resolved = workspace.resolve(scope, path, true)
+    if resolved then
+      tracker.observe_agent_path(scope, resolved, opts)
+    end
+  end
   if type(update.locations) == "table" then
     for _, loc in ipairs(update.locations) do
-      if type(loc) == "table" and type(loc.path) == "string" and loc.path ~= "" then
-        tracker.observe_agent_path(loc.path, { is_completed = is_completed })
+      if type(loc) == "table" then
+        observe(loc.path, { is_completed = is_completed })
       end
     end
   end
@@ -197,9 +214,8 @@ local function track_tool_call_files(update, is_completed)
   if type(update.content) == "table" then
     for _, item in ipairs(update.content) do
       if type(item) == "table" and item.type == "diff" and type(item.path) == "string" then
-        tracker.observe_agent_path(item.path, {
+        observe(item.path, {
           old_text = item.oldText,
-          new_text = item.newText,
           is_completed = true,
         })
       end
@@ -209,16 +225,14 @@ local function track_tool_call_files(update, is_completed)
   if type(update.rawInput) == "table" then
     local raw = update.rawInput
     local candidate = raw.path or raw.file_path or raw.filePath or raw.targetFile or raw.TargetFile
-    if type(candidate) == "string" and candidate ~= "" then
-      tracker.observe_agent_path(candidate, { is_completed = is_completed })
-    end
+    observe(candidate, { is_completed = is_completed })
   end
 end
 
 ---@param method string
 ---@param params table
 function M._handle_notification(method, params)
-  if method ~= "session/update" then
+  if method ~= "session/update" or type(params) ~= "table" then
     return
   end
 
@@ -240,11 +254,17 @@ function M._handle_notification(method, params)
       M._emit("thought_chunk", { text = text })
     end
   elseif kind == "tool_call" then
+    if not session_matches(active_workspace, params) then
+      return
+    end
     local id = update.toolCallId or tostring(#M.state.tool_calls + 1)
     M.state.tool_calls[id] = update
-    track_tool_call_files(update, update.status == "completed")
+    track_tool_call_files(active_workspace, update, update.status == "completed")
     M._emit("tool_call", update)
   elseif kind == "tool_call_update" then
+    if not session_matches(active_workspace, params) then
+      return
+    end
     local id = update.toolCallId
     if id and M.state.tool_calls[id] then
       M.state.tool_calls[id] = vim.tbl_deep_extend("force", M.state.tool_calls[id], update)
@@ -253,7 +273,7 @@ function M._handle_notification(method, params)
     end
     local merged = id and M.state.tool_calls[id] or update
     local done = merged.status == "completed" or merged.status == "failed"
-    track_tool_call_files(merged, done)
+    track_tool_call_files(active_workspace, merged, done)
     M._emit("tool_call_update", merged)
   elseif kind == "plan" then
     M._emit("plan", update)
@@ -278,26 +298,59 @@ function M._handle_notification(method, params)
   end
 end
 
+local permission_kinds = { allow_once = true, allow_always = true, reject_once = true, reject_always = true }
+
+local function valid_permission_options(options)
+  if type(options) ~= "table" or #options == 0 then
+    return false
+  end
+  local seen = {}
+  for _, opt in ipairs(options) do
+    if type(opt) ~= "table" or not permission_kinds[opt.kind] or type(opt.optionId) ~= "string"
+        or opt.optionId == "" or seen[opt.optionId] or (opt.name ~= nil and type(opt.name) ~= "string") then
+      return false
+    end
+    seen[opt.optionId] = true
+  end
+  return true
+end
+
+function M.allow_option_id(options)
+  for _, opt in ipairs(options) do
+    if (opt.kind == "allow_once" or opt.kind == "allow_always")
+        and type(opt.optionId) == "string" and opt.optionId ~= "" then
+      return opt.optionId
+    end
+  end
+end
+
 ---Client-side handlers for ACP agent->client requests.
----@return table
-function M._build_client_handlers()
+function M._build_client_handlers(scope)
+  local function resolve_request(params, reply)
+    if type(params) ~= "table" or type(params.path) ~= "string" or params.path == "" then
+      reply(nil, { code = -32602, message = "Expected a file path" })
+      return
+    end
+    if not session_matches(scope, params) then
+      reply(nil, { code = -32000, message = "File request does not belong to the active ACP session" })
+      return
+    end
+    local path, err = workspace.resolve(scope, params.path, true)
+    if not path then
+      reply(nil, { code = -32000, message = err })
+    end
+    return path
+  end
+
   return {
     ["fs/read_text_file"] = function(params, reply)
-      local path = params.path
-      if not path or path == "" then
-        reply(nil, { code = -32602, message = "Missing 'path' parameter" })
+      local path = resolve_request(params, reply)
+      if not path then
         return
       end
-      local norm = tracker.normalize_path(path)
-      local bufnr = tracker.find_open_buffer(norm)
-      local content
-      if bufnr then
-        content = tracker.get_buffer_text(bufnr)
-      else
-        content = tracker.read_disk(norm)
-      end
+      local content, err = tracker.read_agent_file(scope, path)
       if content == nil then
-        reply(nil, { code = -32002, message = "File not found: " .. path })
+        reply(nil, { code = err and -32000 or -32002, message = err or ("File not found: " .. params.path) })
         return
       end
 
@@ -318,55 +371,44 @@ function M._build_client_handlers()
     end,
 
     ["fs/write_text_file"] = function(params, reply)
-      local path = params.path
-      local content = params.content
-      if not path or path == "" or content == nil then
-        reply(nil, { code = -32602, message = "Missing 'path' or 'content' parameter" })
+      local path = resolve_request(params, reply)
+      if not path then
         return
       end
-      local ok, err = tracker.apply_agent_write(path, content)
+      if type(params.content) ~= "string" then
+        reply(nil, { code = -32602, message = "Expected text content" })
+        return
+      end
+      local ok, err = tracker.apply_agent_write(scope, path, params.content)
       if not ok then
         reply(nil, { code = -32000, message = "Failed to write file: " .. tostring(err) })
         return
       end
-      reply({})
+      reply(vim.empty_dict())
     end,
 
     ["session/request_permission"] = function(params, reply)
-      local options = params.options or {}
-      local tool_call = params.toolCall or {}
-      local kind = tool_call.kind or ""
-      local policy = config.options.auto_approve
-
-      local function pick_allow()
-        for _, opt in ipairs(options) do
-          if opt.kind == "allow_once" or opt.kind == "allow_always" then
-            return opt.optionId
-          end
-        end
-        return options[1] and options[1].optionId
+      local cancelled = { outcome = { outcome = "cancelled" } }
+      if not session_matches(scope, params) or type(params.toolCall) ~= "table"
+          or not valid_permission_options(params.options) then
+        reply(cancelled)
+        return
       end
 
+      local kind = params.toolCall.kind
+      local policy = config.options.auto_approve
       if policy == true or (policy == "edits" and (kind == "read" or kind == "edit")) then
-        local opt_id = pick_allow()
+        local opt_id = M.allow_option_id(params.options)
         if opt_id then
           reply({ outcome = { outcome = "selected", optionId = opt_id } })
           return
         end
       end
 
-      if M._permission_handler then
-        M._permission_handler(params, reply)
+      if M._permission_handler and pcall(M._permission_handler, params, reply) then
         return
       end
-
-      -- Fallback if no UI handler is registered
-      local opt_id = pick_allow()
-      if opt_id then
-        reply({ outcome = { outcome = "selected", optionId = opt_id } })
-      else
-        reply({ outcome = { outcome = "cancelled" } })
-      end
+      reply(cancelled)
     end,
   }
 end
@@ -404,17 +446,33 @@ function M.ensure_connected(cb)
     table.insert(cmd, arg)
   end
 
-  local cwd = vim.fn.getcwd()
-  M.state.cwd = cwd
+  local scope, cwd_err = workspace.open(vim.fn.getcwd())
+  if not scope then
+    M.state.connecting = false
+    M.state.last_error = cwd_err
+    M._emit("error", cwd_err)
+    M._emit("state_changed", M.state)
+    flush_queue(cwd_err)
+    return
+  end
+  active_workspace = scope
+  M.state.session_id = nil
+  M.state.cwd = scope.root
 
   M.client = AcpClient.new({
     cmd = cmd,
-    cwd = cwd,
-    handlers = M._build_client_handlers(),
+    cwd = scope.root,
+    handlers = M._build_client_handlers(scope),
     on_notification = function(method, params)
-      M._handle_notification(method, params)
+      if active_workspace == scope then
+        M._handle_notification(method, params)
+      end
     end,
     on_exit = function(code, signal, stderr)
+      if active_workspace ~= scope then
+        return
+      end
+      active_workspace = nil
       local was_streaming = M.state.streaming
       M.state.connected = false
       M.state.connecting = false
@@ -425,7 +483,7 @@ function M.ensure_connected(cb)
         M.state.last_error = tail
       end
       if was_streaming then
-        tracker.end_turn()
+        tracker.end_turn(scope)
         M._emit("turn_end", { cancelled = true, exit_code = code })
       end
       M._emit("disconnected", { code = code, signal = signal, stderr = stderr })
@@ -503,7 +561,7 @@ function M._create_session_internal(cb)
       return
     end
 
-    M.state.session_id = res.sessionId
+    activate_session(res.sessionId)
     M.state.tool_calls = {}
     M._ingest_session_metadata(res)
 
@@ -553,8 +611,9 @@ end
 ---@param cb? fun(err?: string, result?: table)
 function M.send_prompt(prompt_blocks, cb)
   cb = cb or function() end
+  local busy = "Antigravity is already processing a prompt. Cancel it first with :AntigravityCancel."
   if M.state.streaming then
-    cb("Antigravity is already processing a prompt. Cancel it first with :AntigravityCancel.")
+    cb(busy)
     return
   end
 
@@ -563,10 +622,15 @@ function M.send_prompt(prompt_blocks, cb)
       cb(err)
       return
     end
+    if M.state.streaming then
+      cb(busy)
+      return
+    end
 
+    local scope = active_workspace
     M.state.streaming = true
     M.state.tool_calls = {}
-    tracker.begin_turn()
+    tracker.begin_turn(scope)
     M._emit("turn_start", { session_id = M.state.session_id })
     M._emit("state_changed", M.state)
 
@@ -575,7 +639,7 @@ function M.send_prompt(prompt_blocks, cb)
       prompt = prompt_blocks,
     }, function(perr, pres)
       M.state.streaming = false
-      tracker.end_turn()
+      tracker.end_turn(scope)
       if perr then
         M.state.last_error = perr.message
         M._emit("turn_end", { error = perr.message })
@@ -810,7 +874,7 @@ function M.resume_session(session_id, cb)
             cb(rerr.message)
             return
           end
-          M.state.session_id = session_id
+          activate_session(session_id)
           M._ingest_session_metadata(rres or {})
           M._emit("session_reset", M.state)
           M._emit("state_changed", M.state)
@@ -822,7 +886,7 @@ function M.resume_session(session_id, cb)
         cb(lerr.message)
         return
       end
-      M.state.session_id = session_id
+      activate_session(session_id)
       M._ingest_session_metadata(res or {})
       M._emit("session_reset", M.state)
       M._emit("state_changed", M.state)
@@ -841,6 +905,7 @@ function M.shutdown()
   M.state.connecting = false
   M.state.streaming = false
   M.state.session_id = nil
+  active_workspace = nil
   M._emit("state_changed", M.state)
 end
 

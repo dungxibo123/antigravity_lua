@@ -162,18 +162,9 @@ function M.prompt_permission(params, reply)
     end
   end
 
-  -- In headless mode (no UI), fall back cleanly to vim.ui.select
+  -- There is no user to prompt in a headless session.
   if #vim.api.nvim_list_uis() == 0 then
-    vim.ui.select(options, {
-      prompt = string.format("Antigravity Permission (%s): %s", kind, title),
-      format_item = function(o) return o.name or o.optionId end,
-    }, function(choice)
-      if choice then
-        reply({ outcome = { outcome = "selected", optionId = choice.optionId } })
-      else
-        reply({ outcome = { outcome = "cancelled" } })
-      end
-    end)
+    reply({ outcome = { outcome = "cancelled" } })
     return
   end
 
@@ -235,13 +226,7 @@ function M.prompt_permission(params, reply)
   end
 
   vim.keymap.set("n", "y", function()
-    for _, opt in ipairs(options) do
-      if opt.kind == "allow_once" or opt.kind == "allow_always" then
-        finish(opt.optionId)
-        return
-      end
-    end
-    finish(options[1].optionId)
+    finish(session.allow_option_id(options))
   end, { buffer = buf, nowait = true })
 
   vim.keymap.set("n", "n", function()
