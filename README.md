@@ -284,8 +284,8 @@ All highlight groups are defined with `default = true`, so you can override them
 | `AntigravityTitle` | `Title` | Panel titles and winbar title |
 | `AntigravityHeaderUser` | `Statement` | `## You` section header |
 | `AntigravityHeaderAgent` | `Function` | `## Antigravity` header and model name |
-| `AntigravityUserBg` | Subtle tint from `Normal.bg` (or `CursorLine`) | Background shading for user messages |
-| `AntigravityAgentBg` | Subtle tint from `Normal.bg` (or `Normal`) | Background shading for Antigravity responses |
+| `AntigravityUserBg` | Dark background (`#0b0d12`) with light foreground (`#eef2f8`) | High-contrast styling for user messages |
+| `AntigravityAgentBg` | `Normal` | Standard background and foreground for Antigravity responses |
 | `AntigravityThought` | `Comment` | Thought/reasoning styling |
 | `AntigravityToolPending` | `DiagnosticWarn` | Pending tool call badge |
 | `AntigravityToolRunning` | `DiagnosticInfo` | Running tool call badge |

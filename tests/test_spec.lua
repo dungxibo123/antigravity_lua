@@ -258,6 +258,12 @@ function M.run()
     assert_true(has_user_bg, "user message background highlight applied")
     assert_true(has_agent_bg, "agent message background highlight applied")
 
+    local user_hl = vim.api.nvim_get_hl(0, { name = "AntigravityUserBg", link = false })
+    assert_eq(user_hl.bg, 0x0b0d12, "AntigravityUserBg uses very dark background")
+    assert_eq(user_hl.fg, 0xeef2f8, "AntigravityUserBg uses light foreground")
+    local agent_hl = vim.api.nvim_get_hl(0, { name = "AntigravityAgentBg", link = true })
+    assert_eq(agent_hl.link, "Normal", "AntigravityAgentBg links to Normal")
+
     -- Verify slash command suggestions trigger in input buffer
     vim.api.nvim_set_current_win(chat._ui.input_win)
     vim.api.nvim_buf_set_lines(chat._ui.input_buf, 0, -1, false, { "/ " })

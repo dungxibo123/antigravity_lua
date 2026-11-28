@@ -17,6 +17,13 @@ M._setup_done = false
 function M.setup(opts)
   config.setup(opts)
   highlights.setup()
+  local hl_group = vim.api.nvim_create_augroup("AntigravityHighlights", { clear = true })
+  vim.api.nvim_create_autocmd("ColorScheme", {
+    group = hl_group,
+    callback = function()
+      highlights.setup()
+    end,
+  })
   tracker.setup()
   M._register_keymaps()
   M._setup_done = true
