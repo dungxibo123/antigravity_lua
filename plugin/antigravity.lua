@@ -115,9 +115,14 @@ vim.api.nvim_create_user_command("AntigravityRevert", function(opts)
   agy().revert(arg ~= "" and arg or nil)
 end, { nargs = "?", complete = "file", desc = "Revert file back to pre-Antigravity baseline" })
 
-vim.api.nvim_create_user_command("AntigravitySessions", function()
-  agy().sessions()
-end, { desc = "Browse and resume saved Antigravity sessions" })
+vim.api.nvim_create_user_command("AntigravitySessions", function(opts)
+  local arg = vim.trim(opts.args or "")
+  agy().sessions(arg ~= "" and arg or nil)
+end, { nargs = "?", desc = "Browse and resume saved Antigravity sessions" })
+
+vim.api.nvim_create_user_command("AntigravityContinue", function()
+  agy().continue_session()
+end, { desc = "Continue the most recent Antigravity session in this workspace" })
 
 vim.api.nvim_create_user_command("AntigravityNew", function()
   agy().new_session()

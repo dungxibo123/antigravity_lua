@@ -1,0 +1,15 @@
+ERR 2026-11-28T08:14:02.985 ?.21       vim_mktempdir:3361: tempdir root has invalid permissions (40777): /tmp/nvim.dxng
+ERR 2026-11-28T08:15:25.361 ?.21       vim_mktempdir:3361: tempdir root has invalid permissions (40777): /tmp/nvim.dxng
+ERR 2026-11-28T08:15:25.374 ?.28       vim_mktempdir:3361: tempdir root has invalid permissions (40777): /tmp/nvim.dxng
+ERR 2026-11-28T08:15:26.256 ?.20       vim_mktempdir:3361: tempdir root has invalid permissions (40777): /tmp/nvim.dxng
+ERR 2026-11-28T08:15:31.907 ?.20       vim_mktempdir:3361: tempdir root has invalid permissions (40777): /tmp/nvim.dxng
+ERR 2026-11-28T08:15:39.942 ?.21       vim_mktempdir:3361: tempdir root has invalid permissions (40777): /tmp/nvim.dxng
+ERR 2026-11-28T08:15:43.782 ?.21       vim_mktempdir:3361: tempdir root has invalid permissions (40777): /tmp/nvim.dxng
+ERR 2026-11-28T08:15:51.583 ?.20       vim_mktempdir:3361: tempdir root has invalid permissions (40777): /tmp/nvim.dxng
+ERR 2026-11-28T08:15:56.736 ?.20       vim_mktempdir:3361: tempdir root has invalid permissions (40777): /tmp/nvim.dxng
+ERR 2026-11-28T08:16:02.715 ?.24       vim_mktempdir:3361: tempdir root has invalid permissions (40777): /tmp/nvim.dxng
+WRN 2026-11-28T08:16:04.513 ui.22      tui_stop:658: TUI: timed out waiting for DA1 response
+ERR 2026-11-28T08:16:09.745 ?.24       vim_mktempdir:3361: tempdir root has invalid permissions (40777): /tmp/nvim.dxng
+WRN 2026-11-28T08:16:11.644 ui.22      tui_stop:658: TUI: timed out waiting for DA1 response
+ERR 2026-11-28T08:16:41.282 ?.21       vim_mktempdir:3361: tempdir root has invalid permissions (40777): /tmp/nvim.dxng
+ERR 2026-11-28T08:16:41.294 ?.28       vim_mktempdir:3361: tempdir root has invalid permissions (40777): /tmp/nvim.dxng

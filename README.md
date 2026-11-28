@@ -71,6 +71,7 @@ return {
     "AntigravityAccept",
     "AntigravityRevert",
     "AntigravitySessions",
+    "AntigravityContinue",
     "AntigravityNew",
     "AntigravityCancel",
     "AntigravityLogin",
@@ -321,7 +322,8 @@ All highlight groups are defined with `default = true`, so you can override them
 | `:AntigravityDiff [path]` | Optional file path (file-completed) | Open a 2-pane `vimdiff` tab comparing Antigravity's pre-edit baseline vs current file. |
 | `:AntigravityAccept [path\|all]` | Optional path or `all` | Accept changes and clear diff signs for `[path]`, current buffer, or `all` files. |
 | `:AntigravityRevert [path]` | Optional file path (file-completed) | Revert `[path]` (or current buffer) back to its pre-Antigravity baseline (deletes newly created files). |
-| `:AntigravitySessions` | None | List saved ACP sessions for the current workspace and resume one. |
+| `:AntigravitySessions [id]` | Optional session ID | List saved ACP sessions for the current workspace (or resume `[id]` directly) and replay history into the chat. |
+| `:AntigravityContinue` | None | Continue the most recently updated saved session in the current workspace. |
 | `:AntigravityNew` | None | Start a fresh ACP session and clear the transcript. |
 | `:AntigravityCancel` | None | Cancel the currently streaming response turn (`session/cancel`). |
 | `:AntigravityLogin` | None | Open a terminal split running `agy acp --login` to authenticate. |
@@ -332,7 +334,7 @@ All highlight groups are defined with `default = true`, so you can override them
 
 ### Chat Input Slash Commands
 
-Type any of these directly into the chat prompt box (supports `<C-x><C-o>` omnifunc completion):
+Type any of these directly into the chat prompt box (auto-suggested as you type `/`, or manually via `<C-x><C-o>`):
 
 | Slash Command | Description |
 |---|---|
@@ -340,7 +342,8 @@ Type any of these directly into the chat prompt box (supports `<C-x><C-o>` omnif
 | `/mode [id]` | Open mode picker, or switch directly to `[id]`. |
 | `/changes` | Open the tracked changes drawer. |
 | `/diff [path]` | Open side-by-side baseline diff for `[path]` or latest changed file. |
-| `/sessions` | Browse and resume saved ACP sessions. |
+| `/sessions [id]` | Browse and resume saved ACP sessions (or resume `[id]` directly). |
+| `/continue` | Continue the most recent saved session for this workspace. |
 | `/new` | Start a new conversation session. |
 | `/clear` | Clear the chat transcript buffer. |
 | `/cancel` | Cancel the active streaming turn. |
@@ -428,7 +431,8 @@ agy.inline(instruction, opts)   -- Request inline code edit on current line/rang
 agy.fix()                       -- Send current buffer LSP diagnostics to fix
 agy.select_model()              -- Open model selector
 agy.select_mode()               -- Open mode selector
-agy.sessions()                  -- Open session browser
+agy.sessions(id)                -- Open session browser (or resume session `id` directly)
+agy.continue_session()          -- Continue most recent saved session in workspace
 agy.changes()                   -- Toggle tracked changes drawer
 agy.diff(path)                  -- Open side-by-side diff vs baseline
 agy.accept(path)                -- Accept changes (nil = all files)

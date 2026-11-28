@@ -215,6 +215,27 @@ local function track_tool_call_files(update, is_completed)
   end
 end
 
+---@param content any
+---@return string
+local function extract_content_text(content)
+  if type(content) ~= "table" then
+    return ""
+  end
+  if type(content.text) == "string" then
+    return content.text
+  end
+  if #content > 0 then
+    local parts = {}
+    for _, block in ipairs(content) do
+      if type(block) == "table" and type(block.text) == "string" then
+        table.insert(parts, block.text)
+      end
+    end
+    return table.concat(parts)
+  end
+  return ""
+end
+
 ---@param method string
 ---@param params table
 function M._handle_notification(method, params)
@@ -229,13 +250,18 @@ function M._handle_notification(method, params)
 
   local kind = update.sessionUpdate or update.type
 
-  if kind == "agent_message_chunk" then
-    local text = update.content and update.content.text or ""
+  if kind == "user_message_chunk" then
+    local text = extract_content_text(update.content)
+    if text ~= "" then
+      M._emit("user_message_chunk", { text = text })
+    end
+  elseif kind == "agent_message_chunk" then
+    local text = extract_content_text(update.content)
     if text ~= "" then
       M._emit("message_chunk", { text = text })
     end
   elseif kind == "agent_thought_chunk" then
-    local text = update.content and update.content.text or ""
+    local text = extract_content_text(update.content)
     if text ~= "" then
       M._emit("thought_chunk", { text = text })
     end
@@ -795,6 +821,14 @@ function M.resume_session(session_id, cb)
       cb(err)
       return
     end
+    M._emit("session_loading", { session_id = session_id })
+    local function finish_load(res)
+      M.state.session_id = session_id
+      M._ingest_session_metadata(res or {})
+      M._emit("session_reset", M.state)
+      M._emit("state_changed", M.state)
+      cb(nil)
+    end
     M.client:request("session/load", {
       sessionId = session_id,
       cwd = M.state.cwd,
@@ -807,27 +841,49 @@ function M.resume_session(session_id, cb)
           mcpServers = {},
         }, function(rerr, rres)
           if rerr then
+            M._emit("session_load_failed", rerr.message)
             cb(rerr.message)
             return
           end
-          M.state.session_id = session_id
-          M._ingest_session_metadata(rres or {})
-          M._emit("session_reset", M.state)
-          M._emit("state_changed", M.state)
-          cb(nil)
+          finish_load(rres)
         end, config.options.rpc_timeout_ms)
         return
       end
       if lerr then
+        M._emit("session_load_failed", lerr.message)
         cb(lerr.message)
         return
       end
-      M.state.session_id = session_id
-      M._ingest_session_metadata(res or {})
-      M._emit("session_reset", M.state)
-      M._emit("state_changed", M.state)
-      cb(nil)
+      finish_load(res)
     end, config.options.rpc_timeout_ms)
+  end)
+end
+
+---Resume the most recently updated saved session for the current workspace.
+---@param cb? fun(err?: string, session_id?: string)
+function M.continue_latest(cb)
+  cb = cb or function() end
+  M.list_sessions(function(sessions, err)
+    if err then
+      cb(err)
+      return
+    end
+    if #sessions == 0 then
+      cb("No saved sessions for this workspace")
+      return
+    end
+    local sorted = vim.deepcopy(sessions)
+    table.sort(sorted, function(a, b)
+      return tostring(a.updatedAt or "") > tostring(b.updatedAt or "")
+    end)
+    local target = sorted[1]
+    if not target or not target.sessionId then
+      cb("No valid session ID returned by server")
+      return
+    end
+    M.resume_session(target.sessionId, function(rerr)
+      cb(rerr, rerr == nil and target.sessionId or nil)
+    end)
   end)
 end
 

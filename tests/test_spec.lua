@@ -67,6 +67,7 @@ function M.run()
     assert_true(cmds.AntigravityDiff ~= nil, ":AntigravityDiff command missing")
     assert_true(cmds.AntigravityInline ~= nil, ":AntigravityInline command missing")
     assert_true(cmds.AntigravityFix ~= nil, ":AntigravityFix command missing")
+    assert_true(cmds.AntigravityContinue ~= nil, ":AntigravityContinue command missing")
   end)
 
   test("ACP handshake, session creation, and model/mode switching", function()
@@ -217,7 +218,7 @@ function M.run()
     assert_eq(#after_accept, 0, "accept cleared extmarks")
   end)
 
-  test("Session list and resume work over ACP", function()
+  test("Session list, resume replay, and continue work over ACP", function()
     local list_res = nil
     session.list_sessions(function(sessions, err)
       assert_eq(err, nil, "list_sessions err")
@@ -226,13 +227,58 @@ function M.run()
     wait_until(function() return list_res ~= nil end, 3000, "list_sessions")
     assert_eq(#list_res, 2, "two mock sessions listed")
 
-    local resumed = false
-    session.resume_session("sess_mock_2", function(err)
-      assert_eq(err, nil, "resume_session err")
-      resumed = true
+    chat.open({ focus = "input" })
+    local continued = false
+    local continued_sid = nil
+    session.continue_latest(function(err, sid)
+      assert_eq(err, nil, "continue_latest err")
+      continued_sid = sid
+      continued = true
     end)
-    wait_until(function() return resumed end, 3000, "resume_session")
+    wait_until(function() return continued end, 3000, "continue_latest")
+    assert_eq(continued_sid, "sess_mock_2", "continue_latest picked newest session")
     assert_eq(session.state.session_id, "sess_mock_2", "session id updated to resumed session")
+
+    local lines = vim.api.nvim_buf_get_lines(chat._ui.transcript_buf, 0, -1, false)
+    local joined = table.concat(lines, "\n")
+    assert_true(joined:find("Previous user question", 1, true) ~= nil, "replayed user message in transcript")
+    assert_true(joined:find("Recalling earlier context", 1, true) ~= nil, "replayed thought chunk in transcript")
+    assert_true(joined:find("Previous Antigravity reply", 1, true) ~= nil, "replayed agent message in transcript")
+
+    local msg_ns = vim.api.nvim_get_namespaces()["antigravity_chat_msg_bg"]
+    local msg_marks = vim.api.nvim_buf_get_extmarks(chat._ui.transcript_buf, msg_ns, 0, -1, { details = true })
+    local has_user_bg, has_agent_bg = false, false
+    for _, m in ipairs(msg_marks) do
+      if m[4] and m[4].line_hl_group == "AntigravityUserBg" then
+        has_user_bg = true
+      elseif m[4] and m[4].line_hl_group == "AntigravityAgentBg" then
+        has_agent_bg = true
+      end
+    end
+    assert_true(has_user_bg, "user message background highlight applied")
+    assert_true(has_agent_bg, "agent message background highlight applied")
+
+    -- Verify slash command suggestions trigger in input buffer
+    vim.api.nvim_set_current_win(chat._ui.input_win)
+    vim.api.nvim_buf_set_lines(chat._ui.input_buf, 0, -1, false, { "/ " })
+    vim.api.nvim_win_set_cursor(chat._ui.input_win, { 1, 1 })
+    local start0 = chat.complete_input(1, "")
+    assert_eq(start0, 0, "complete_input findstart at /")
+    local items = chat.complete_input(0, "/")
+    assert_true(#items >= 10, "slash commands suggested for /")
+    local has_continue = false
+    for _, item in ipairs(items) do
+      if item.word == "/continue" then
+        has_continue = true
+      end
+    end
+    assert_true(has_continue, "/continue included in slash completions")
+
+    -- Verify path-like text does not falsely trigger slash-command completion
+    vim.api.nvim_buf_set_lines(chat._ui.input_buf, 0, -1, false, { "src/main " })
+    vim.api.nvim_win_set_cursor(chat._ui.input_win, { 1, 4 })
+    assert_eq(chat.complete_input(1, ""), -3, "complete_input ignores mid-word slash")
+    chat.close()
   end)
 
   session.shutdown()

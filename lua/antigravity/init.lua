@@ -159,8 +159,32 @@ function M.select_mode()
   end)
 end
 
-function M.sessions()
+---@param session_id? string
+function M.sessions(session_id)
+  if session_id and session_id ~= "" then
+    chat.open({ focus = "transcript" })
+    session.resume_session(session_id, function(err)
+      if err then
+        vim.notify("Antigravity: failed to resume session: " .. err, vim.log.levels.ERROR)
+      else
+        vim.notify("Antigravity: resumed session " .. session_id, vim.log.levels.INFO)
+      end
+    end)
+    return
+  end
   picker.pick_session()
+end
+
+---Continue the most recently updated saved session for this workspace.
+function M.continue_session()
+  chat.open({ focus = "transcript" })
+  session.continue_latest(function(err, sid)
+    if err then
+      vim.notify("Antigravity: " .. err, vim.log.levels.ERROR)
+    elseif sid then
+      vim.notify("Antigravity: resumed session " .. sid, vim.log.levels.INFO)
+    end
+  end)
 end
 
 function M.changes()

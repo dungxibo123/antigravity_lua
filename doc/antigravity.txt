@@ -31,7 +31,8 @@ code change tracking for both open buffers and files opened later.
 :AntigravityDiff [path]     Open a vimdiff tab vs pre-Antigravity baseline.
 :AntigravityAccept [path]   Accept changes and clear diff signs.
 :AntigravityRevert [path]   Revert file back to pre-Antigravity baseline.
-:AntigravitySessions        Browse and resume saved ACP sessions.
+:AntigravitySessions [id]   Browse saved ACP sessions or resume [id].
+:AntigravityContinue        Continue the most recent session in this workspace.
 :AntigravityNew             Start a new conversation session.
 :AntigravityCancel          Cancel active streaming generation.
 :AntigravityLogin           Run `agy acp --login` in a terminal split.
@@ -41,9 +42,9 @@ code change tracking for both open buffers and files opened later.
 
 The side-chat consists of a Markdown transcript window and a multiline prompt
 input window. Use `<C-s>` (insert/normal) or `<CR>` (normal) to send a prompt.
-Slash commands (`/model`, `/mode`, `/changes`, `/diff`, `/sessions`, `/new`,
-`/clear`, `/cancel`, `/help`) and `@mentions` (`@file`, `@buffers`,
-`@diagnostics`, `@changes`, `@<path>`) are supported in the prompt box.
+Slash commands (`/model`, `/mode`, `/changes`, `/diff`, `/sessions`, `/continue`,
+`/new`, `/clear`, `/cancel`, `/login`, `/help`) and `@mentions` (`@file`,
+`@buffers`, `@diagnostics`, `@changes`, `@<path>`) auto-suggest in the prompt box.
 
 ==============================================================================
 4. CHANGE TRACKING                                       *antigravity-tracker*

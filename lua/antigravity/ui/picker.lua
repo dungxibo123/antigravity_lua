@@ -127,6 +127,7 @@ function M.pick_session()
       if not choice or not choice.sessionId then
         return
       end
+      require("antigravity.ui.chat").open({ focus = "transcript" })
       session.resume_session(choice.sessionId, function(rerr)
         if rerr then
           vim.notify("Antigravity: failed to resume session: " .. rerr, vim.log.levels.ERROR)

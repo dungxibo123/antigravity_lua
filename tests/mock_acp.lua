@@ -215,12 +215,46 @@ local function handle_msg(msg)
       id = msg.id,
       result = {
         sessions = {
-          { sessionId = "sess_mock_1", title = "Mock Session 1" },
-          { sessionId = "sess_mock_2", title = "Mock Session 2" },
+          { sessionId = "sess_mock_1", title = "Mock Session 1", updatedAt = "2026-11-28T08:00:00Z" },
+          { sessionId = "sess_mock_2", title = "Mock Session 2", updatedAt = "2026-11-28T08:10:00Z" },
         },
       },
     })
   elseif m == "session/load" then
+    local sid = msg.params and msg.params.sessionId or "sess_mock_2"
+    send({
+      jsonrpc = "2.0",
+      method = "session/update",
+      params = {
+        sessionId = sid,
+        update = {
+          sessionUpdate = "user_message_chunk",
+          content = { type = "text", text = "Previous user question" },
+        },
+      },
+    })
+    send({
+      jsonrpc = "2.0",
+      method = "session/update",
+      params = {
+        sessionId = sid,
+        update = {
+          sessionUpdate = "agent_thought_chunk",
+          content = { type = "text", text = "Recalling earlier context" },
+        },
+      },
+    })
+    send({
+      jsonrpc = "2.0",
+      method = "session/update",
+      params = {
+        sessionId = sid,
+        update = {
+          sessionUpdate = "agent_message_chunk",
+          content = { type = "text", text = "Previous Antigravity reply" },
+        },
+      },
+    })
     send({
       jsonrpc = "2.0",
       id = msg.id,

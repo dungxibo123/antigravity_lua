@@ -49,6 +49,9 @@ M._ui = {
   origin_win = nil,
   origin_buf = nil,
   active_turn = nil,
+  loading_session = false,
+  replay_user = nil,
+  replay_agent = nil,
   spinner_timer = nil,
   spinner_idx = 1,
   subscribed = false,
@@ -219,9 +222,9 @@ local function replace_transcript_range(start_line, end_line, lines)
   end
 end
 
----Render the active turn's live streaming section in place without rewriting prior history.
-function M._render_active_turn()
-  local turn = M._ui.active_turn
+---Render a turn table (live or replayed) in place in the transcript buffer.
+---@param turn table
+local function render_turn(turn)
   local buf = M._ui.transcript_buf
   if not turn or not buf or not vim.api.nvim_buf_is_valid(buf) then
     return
@@ -268,13 +271,15 @@ function M._render_active_turn()
   end
 
   if turn.finished then
-    local changes = tracker.get_changes(false)
-    if #changes > 0 then
-      table.insert(lines, "")
-      table.insert(lines, string.format("**%s Tracked Changes (%d files):** *(press `gc` to review, `gd` to diff)*", icons.diff, #changes))
-      for _, c in ipairs(changes) do
-        local rel = vim.fn.fnamemodify(c.path, ":.")
-        table.insert(lines, string.format("- `%s` (%s, +%d/-%d)", rel, c.status, c.added, c.removed))
+    if not turn.replayed then
+      local changes = tracker.get_changes(false)
+      if #changes > 0 then
+        table.insert(lines, "")
+        table.insert(lines, string.format("**%s Tracked Changes (%d files):** *(press `gc` to review, `gd` to diff)*", icons.diff, #changes))
+        for _, c in ipairs(changes) do
+          local rel = vim.fn.fnamemodify(c.path, ":.")
+          table.insert(lines, string.format("- `%s` (%s, +%d/-%d)", rel, c.status, c.added, c.removed))
+        end
       end
     end
     table.insert(lines, "")
@@ -298,6 +303,28 @@ function M._render_active_turn()
   apply_message_bg(buf, agent_start, agent_end, "AntigravityAgentBg")
 end
 
+---@param turn table
+---@param event string
+---@param data table
+local function apply_turn_event(turn, event, data)
+  if event == "message_chunk" then
+    turn.message = turn.message .. (data.text or "")
+  elseif event == "thought_chunk" then
+    turn.thought = turn.thought .. (data.text or "")
+  elseif event == "tool_call" or event == "tool_call_update" then
+    local tid = data.toolCallId or tostring(#turn.tool_order + 1)
+    if not turn.tools[tid] then
+      table.insert(turn.tool_order, tid)
+    end
+    turn.tools[tid] = data
+  end
+end
+
+---Render the active turn's live streaming section in place without rewriting prior history.
+function M._render_active_turn()
+  render_turn(M._ui.active_turn)
+end
+
 function M._ensure_buffers()
   highlights.setup()
 
@@ -316,7 +343,7 @@ function M._ensure_buffers()
       "",
       "Type a message below and press `<C-s>` (or `<CR>` in normal mode) to chat.",
       "Useful mentions: `@file`, `@buffers`, `@diagnostics`, `@changes`, `@path/to/file`.",
-      "Commands: `/model`, `/mode`, `/changes`, `/diff`, `/sessions`, `/new`, `/clear`, `/help`.",
+      "Commands: `/model`, `/mode`, `/changes`, `/diff`, `/sessions`, `/continue`, `/new`, `/clear`, `/help`.",
       "",
       "---",
       "",
@@ -381,8 +408,30 @@ function M._ensure_buffers()
     vim.bo[ibuf].filetype = "antigravity-input"
     vim.bo[ibuf].modifiable = true
 
-    -- Omnifunc for @mentions and /slash commands
+    -- Omnifunc & auto-popup completion for @mentions and /slash commands
     vim.bo[ibuf].omnifunc = "v:lua.require'antigravity.ui.chat'.complete_input"
+    vim.bo[ibuf].completeopt = "menuone,noselect,noinsert"
+
+    vim.api.nvim_create_autocmd("TextChangedI", {
+      buffer = ibuf,
+      callback = function()
+        M._trigger_input_completion()
+      end,
+    })
+
+    vim.keymap.set("i", "<CR>", function()
+      if vim.fn.pumvisible() == 1 and vim.fn.complete_info({ "selected" }).selected ~= -1 then
+        return "\25"
+      end
+      return "\r"
+    end, { buffer = ibuf, expr = true, silent = true })
+
+    vim.keymap.set("i", "<Tab>", function()
+      if vim.fn.pumvisible() == 1 then
+        return "\14"
+      end
+      return "\t"
+    end, { buffer = ibuf, expr = true, silent = true })
 
     vim.keymap.set("n", "<CR>", function() M.submit_input() end, { buffer = ibuf, silent = true })
     vim.keymap.set({ "n", "i" }, "<C-s>", function()
@@ -417,19 +466,78 @@ function M._ensure_buffers()
         M.update_winbar()
       elseif event == "turn_start" then
         M._start_spinner()
-      elseif event == "message_chunk" and M._ui.active_turn then
-        M._ui.active_turn.message = M._ui.active_turn.message .. (data.text or "")
-        M._render_active_turn()
-      elseif event == "thought_chunk" and M._ui.active_turn then
-        M._ui.active_turn.thought = M._ui.active_turn.thought .. (data.text or "")
-        M._render_active_turn()
-      elseif (event == "tool_call" or event == "tool_call_update") and M._ui.active_turn then
-        local tid = data.toolCallId or tostring(#M._ui.active_turn.tool_order + 1)
-        if not M._ui.active_turn.tools[tid] then
-          table.insert(M._ui.active_turn.tool_order, tid)
+      elseif event == "session_loading" then
+        M._ui.loading_session = true
+        M._ui.active_turn = nil
+        M._ui.replay_user = nil
+        M._ui.replay_agent = nil
+        local tbuf = M._ui.transcript_buf
+        if tbuf and vim.api.nvim_buf_is_valid(tbuf) then
+          local icons = highlights.icons()
+          vim.bo[tbuf].modifiable = true
+          vim.api.nvim_buf_clear_namespace(tbuf, MSG_NS, 0, -1)
+          vim.api.nvim_buf_set_lines(tbuf, 0, -1, false, {
+            string.format("# %s Antigravity", icons.logo),
+            "",
+          })
+          vim.bo[tbuf].modifiable = false
         end
-        M._ui.active_turn.tools[tid] = data
-        M._render_active_turn()
+      elseif event == "user_message_chunk" and M._ui.loading_session then
+        if M._ui.replay_agent then
+          M._ui.replay_agent.finished = true
+          render_turn(M._ui.replay_agent)
+          M._ui.replay_agent = nil
+        end
+        local tbuf = M._ui.transcript_buf
+        if tbuf and vim.api.nvim_buf_is_valid(tbuf) then
+          local icons = highlights.icons()
+          if not M._ui.replay_user then
+            local header_line = vim.api.nvim_buf_line_count(tbuf)
+            append_transcript_lines({ string.format("## %s You", icons.user) })
+            local body_start = vim.api.nvim_buf_line_count(tbuf)
+            M._ui.replay_user = {
+              header_line = header_line,
+              start_line = body_start,
+              end_line = body_start,
+              text = "",
+            }
+          end
+          M._ui.replay_user.text = M._ui.replay_user.text .. (data.text or "")
+          local body_lines = vim.split(M._ui.replay_user.text, "\n", { plain = true })
+          replace_transcript_range(M._ui.replay_user.start_line, M._ui.replay_user.end_line, body_lines)
+          M._ui.replay_user.end_line = M._ui.replay_user.start_line + #body_lines
+          apply_message_bg(tbuf, M._ui.replay_user.header_line, M._ui.replay_user.end_line, "AntigravityUserBg")
+        end
+      elseif (event == "message_chunk" or event == "thought_chunk" or event == "tool_call" or event == "tool_call_update") then
+        if M._ui.active_turn then
+          apply_turn_event(M._ui.active_turn, event, data)
+          M._render_active_turn()
+        elseif M._ui.loading_session then
+          if M._ui.replay_user then
+            append_transcript_lines({ "" })
+            M._ui.replay_user = nil
+          end
+          local tbuf = M._ui.transcript_buf
+          if tbuf and vim.api.nvim_buf_is_valid(tbuf) then
+            if not M._ui.replay_agent then
+              local icons = highlights.icons()
+              append_transcript_lines({ string.format("## %s Antigravity", icons.agent) })
+              local start_line = vim.api.nvim_buf_line_count(tbuf)
+              M._ui.replay_agent = {
+                start_line = start_line,
+                end_line = start_line,
+                thought = "",
+                message = "",
+                tools = {},
+                tool_order = {},
+                finished = false,
+                replayed = true,
+              }
+            end
+            apply_turn_event(M._ui.replay_agent, event, data)
+            render_turn(M._ui.replay_agent)
+          end
+        end
       elseif event == "turn_end" then
         M._stop_spinner()
         if M._ui.active_turn then
@@ -450,11 +558,27 @@ function M._ensure_buffers()
           "",
         })
         M.update_winbar()
+      elseif event == "session_load_failed" then
+        M._ui.loading_session = false
+        M._ui.replay_user = nil
+        M._ui.replay_agent = nil
       elseif event == "session_reset" then
+        local was_loading = M._ui.loading_session
+        M._ui.loading_session = false
+        if M._ui.replay_user then
+          append_transcript_lines({ "" })
+          M._ui.replay_user = nil
+        end
+        if M._ui.replay_agent then
+          M._ui.replay_agent.finished = true
+          render_turn(M._ui.replay_agent)
+          M._ui.replay_agent = nil
+        end
         local icons = highlights.icons()
+        local verb = was_loading and "Resumed" or "Switched to"
         append_transcript_lines({
           "",
-          string.format("> %s *Switched to session `%s`*", icons.logo, tostring(session.state.session_id)),
+          string.format("> %s *%s session `%s`*", icons.logo, verb, tostring(session.state.session_id)),
           "",
         })
         M.update_winbar()
@@ -467,6 +591,39 @@ function M._ensure_buffers()
   end
 end
 
+---Find a `/` command or `@` mention token at the cursor (start of line or after whitespace).
+---@param prefix string
+---@return integer? start_0col 0-indexed byte offset of `/` or `@`
+---@return string? token
+local function find_completion_token(prefix)
+  local before, token = prefix:match("^(.*%s)([/@][^%s]*)$")
+  if token then
+    return #before, token
+  end
+  local head = prefix:match("^([/@][^%s]*)$")
+  if head then
+    return 0, head
+  end
+  return nil, nil
+end
+
+---Automatically open the completion popup when typing `/` commands or `@` mentions.
+function M._trigger_input_completion()
+  if vim.api.nvim_get_mode().mode:sub(1, 1) ~= "i" then
+    return
+  end
+  local line = vim.api.nvim_get_current_line()
+  local col = vim.api.nvim_win_get_cursor(0)[2]
+  local start0, token = find_completion_token(line:sub(1, col))
+  if not start0 or not token then
+    return
+  end
+  local matches = M.complete_input(0, token)
+  if #matches > 0 then
+    vim.fn.complete(start0 + 1, matches)
+  end
+end
+
 ---Omnifunc for `@` mentions and `/` slash commands in the prompt buffer.
 function M.complete_input(findstart, base)
   local line = vim.api.nvim_get_current_line()
@@ -474,8 +631,8 @@ function M.complete_input(findstart, base)
   local prefix = line:sub(1, col)
 
   if findstart == 1 then
-    local s = prefix:find("[@/][^%s]*$")
-    return s and (s - 1) or -3
+    local start0 = find_completion_token(prefix)
+    return start0 or -3
   end
 
   local results = {}
@@ -486,14 +643,26 @@ function M.complete_input(findstart, base)
       { word = "/changes", menu = "Open tracked changes drawer" },
       { word = "/diff", menu = "Open baseline diff for changed file" },
       { word = "/sessions", menu = "List & resume saved sessions" },
+      { word = "/continue", menu = "Continue most recent session" },
       { word = "/new", menu = "Start a fresh conversation" },
       { word = "/clear", menu = "Clear chat transcript" },
       { word = "/cancel", menu = "Cancel active turn" },
+      { word = "/login", menu = "Authenticate Antigravity CLI" },
       { word = "/help", menu = "Show help" },
     }
+    local seen = {}
     for _, c in ipairs(cmds) do
+      seen[c.word] = true
       if c.word:find(base, 1, true) == 1 then
         table.insert(results, c)
+      end
+    end
+    for _, ac in ipairs(session.state.available_commands or {}) do
+      local name = ac.name or ""
+      local word = name:sub(1, 1) == "/" and name or ("/" .. name)
+      if name ~= "" and not seen[word] and word:find(base, 1, true) == 1 then
+        seen[word] = true
+        table.insert(results, { word = word, menu = ac.description or "ACP command" })
       end
     end
     return results
@@ -717,7 +886,10 @@ function M._handle_slash_command(raw_text)
     diff_ui.open_diff(arg ~= "" and arg or nil)
     return true
   elseif cmd == "sessions" then
-    picker.pick_session()
+    require("antigravity").sessions(arg ~= "" and arg or nil)
+    return true
+  elseif cmd == "continue" then
+    require("antigravity").continue_session()
     return true
   elseif cmd == "new" then
     M.new_chat()
@@ -738,10 +910,12 @@ function M._handle_slash_command(raw_text)
       "- `/mode [id]` — Choose agent mode (`auto`, `accept-edits`, `plan`)",
       "- `/changes` — Open tracked code changes drawer",
       "- `/diff [path]` — Open side-by-side baseline diff",
-      "- `/sessions` — Resume a previous session",
+      "- `/sessions [id]` — Browse saved sessions or resume by ID",
+      "- `/continue` — Continue the most recent session",
       "- `/new` — Start a new session",
       "- `/clear` — Clear transcript buffer",
       "- `/cancel` — Cancel current generation (`<C-c>`)",
+      "- `/login` — Authenticate `agy` CLI",
       "",
     })
     return true
