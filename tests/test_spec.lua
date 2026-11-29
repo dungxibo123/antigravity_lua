@@ -122,7 +122,19 @@ function M.run()
     chat.open()
     assert_true(chat.is_open(), "chat reopened")
     vim.api.nvim_win_close(chat._ui.input_win, true)
-    wait_until(function() return not chat.is_open() end, 2000, "paired window cleanup on WinClosed")
+    wait_until(function()
+      return chat._ui.transcript_win == nil and chat._ui.input_win == nil
+    end, 2000, "paired window cleanup on WinClosed")
+
+    -- Switching layouts between vsplit, split, bottom, top, and float
+    for _, layout in ipairs({ "vsplit", "split", "bottom", "top", "float" }) do
+      chat.open({ position = layout })
+      vim.wait(30)
+      assert_true(chat.is_open(), "chat stays open after layout switch: " .. layout)
+      assert_eq(chat._ui.position, layout, "chat position recorded: " .. layout)
+    end
+    chat.close()
+    assert_true(not chat.is_open(), "chat closed after layout switches")
   end)
 
   test("Context builder expands @file, @buffers, and selection", function()

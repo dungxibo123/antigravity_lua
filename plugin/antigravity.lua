@@ -26,13 +26,22 @@ end, {
   desc = "Toggle Antigravity side-chat or ask a prompt",
 })
 
-vim.api.nvim_create_user_command("AntigravityToggle", function()
-  agy().toggle()
-end, { desc = "Toggle Antigravity side-chat window" })
+local function complete_positions(arg_lead)
+  local positions = { "right", "left", "bottom", "top", "vsplit", "split", "float" }
+  return vim.tbl_filter(function(p)
+    return p:find(arg_lead or "", 1, true) == 1
+  end, positions)
+end
 
-vim.api.nvim_create_user_command("AntigravityOpen", function()
-  agy().open()
-end, { desc = "Open Antigravity side-chat window" })
+vim.api.nvim_create_user_command("AntigravityToggle", function(opts)
+  local arg = vim.trim(opts.args or "")
+  agy().toggle(arg ~= "" and arg or nil)
+end, { nargs = "?", complete = complete_positions, desc = "Toggle Antigravity chat window" })
+
+vim.api.nvim_create_user_command("AntigravityOpen", function(opts)
+  local arg = vim.trim(opts.args or "")
+  agy().open(arg ~= "" and arg or nil)
+end, { nargs = "?", complete = complete_positions, desc = "Open Antigravity chat window (optional layout)" })
 
 vim.api.nvim_create_user_command("AntigravityClose", function()
   agy().close()

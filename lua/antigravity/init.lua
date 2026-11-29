@@ -51,12 +51,14 @@ function M._register_keymaps()
   map("n", km.prev_change, function() tracker.jump_hunk("prev") end, "Previous Antigravity change")
 end
 
-function M.toggle()
-  chat.toggle()
+---@param opts? string|{ focus?: "input"|"transcript", position?: string }
+function M.toggle(opts)
+  chat.toggle(type(opts) == "string" and { position = opts } or opts)
 end
 
-function M.open()
-  chat.open()
+---@param opts? string|{ focus?: "input"|"transcript", position?: string }
+function M.open(opts)
+  chat.open(type(opts) == "string" and { position = opts } or opts)
 end
 
 function M.close()

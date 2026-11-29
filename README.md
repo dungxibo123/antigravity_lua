@@ -132,7 +132,7 @@ return {
     rpc_timeout_ms = 30000,
 
     ui = {
-      -- Side-chat layout: "right" | "left" | "bottom" | "float"
+      -- Chat layout: "right" | "left" | "bottom" | "top" | "vsplit" | "split" | "float"
       position = "right",
       -- Fraction of editor columns (< 1) or fixed column count (>= 1).
       width = 0.38,
@@ -228,7 +228,7 @@ require("lualine").setup({
 
 | Option | Type | Default | Description |
 |---|---|---|---|
-| `ui.position` | `"right" \| "left" \| "bottom" \| "float"` | `"right"` | Placement of the side-chat window. |
+| `ui.position` | `"right" \| "left" \| "bottom" \| "top" \| "vsplit" \| "split" \| "float"` | `"right"` | Placement/split style of the chat window. |
 | `ui.width` | `number` | `0.38` | Fraction of columns if `< 1` (min 36), or exact columns if `>= 1`. |
 | `ui.height` | `number` | `0.38` | Fraction of lines if `< 1` (min 12), or exact lines if `>= 1` (for `bottom`/`float`). |
 | `ui.input_height` | `integer` | `6` | Height in lines of the bottom prompt input window. |
@@ -310,8 +310,8 @@ All highlight groups are defined with `default = true`, so you can override them
 | Command | Arguments / Range | Description |
 |---|---|---|
 | `:Antigravity [prompt]` | Optional args, `[range]` | Toggle side-chat if no args; otherwise send `[prompt]` (with range if given). |
-| `:AntigravityToggle` | None | Toggle the side-chat window open/closed. |
-| `:AntigravityOpen` | None | Open (or focus) the side-chat window. |
+| `:AntigravityToggle [layout]` | Optional layout | Toggle the chat window open/closed (optionally in `right`/`left`/`bottom`/`top`/`vsplit`/`split`/`float`). |
+| `:AntigravityOpen [layout]` | Optional layout | Open, focus, or switch the chat window to `[layout]` (`vsplit`, `split`, `right`, `left`, `bottom`, `top`, `float`). |
 | `:AntigravityClose` | None | Close the side-chat window (keeps session alive). |
 | `:AntigravityAsk [prompt]` | Optional args, `[range]` | Prompt Antigravity (prompts via `vim.ui.input` if empty; attaches range if selected). |
 | `:AntigravityInline [instruction]` | Optional args, `[range]` | Ask Antigravity to edit the current line or visual range directly on disk. |
@@ -344,6 +344,7 @@ Type any of these directly into the chat prompt box (auto-suggested as you type 
 | `/diff [path]` | Open side-by-side baseline diff for `[path]` or latest changed file. |
 | `/sessions [id]` | Browse and resume saved ACP sessions (or resume `[id]` directly). |
 | `/continue` | Continue the most recent saved session for this workspace. |
+| `/layout [pos]` | Switch chat layout (`right`, `left`, `bottom`, `top`, `vsplit`, `split`, `float`). |
 | `/new` | Start a new conversation session. |
 | `/clear` | Clear the chat transcript buffer. |
 | `/cancel` | Cancel the active streaming turn. |

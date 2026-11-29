@@ -35,7 +35,7 @@ M.defaults = {
   -- Note: `session/prompt` has no short timeout because agent turns can run as long as needed.
   rpc_timeout_ms = 30000,
   ui = {
-    -- "right" | "left" | "bottom" | "float"
+    -- "right" | "left" | "bottom" | "top" | "vsplit" | "split" | "float"
     position = "right",
     -- If < 1, fraction of editor columns; if >= 1, fixed column count.
     width = 0.38,

@@ -49,6 +49,8 @@ M._ui = {
   origin_win = nil,
   origin_buf = nil,
   active_turn = nil,
+  position = nil,
+  layout_gen = 0,
   loading_session = false,
   replay_user = nil,
   replay_agent = nil,
@@ -644,6 +646,7 @@ function M.complete_input(findstart, base)
       { word = "/diff", menu = "Open baseline diff for changed file" },
       { word = "/sessions", menu = "List & resume saved sessions" },
       { word = "/continue", menu = "Continue most recent session" },
+      { word = "/layout", menu = "Switch chat layout (right/left/bottom/top/vsplit/split/float)" },
       { word = "/new", menu = "Start a fresh conversation" },
       { word = "/clear", menu = "Clear chat transcript" },
       { word = "/cancel", menu = "Cancel active turn" },
@@ -690,23 +693,45 @@ function M.complete_input(findstart, base)
   return results
 end
 
+M.POSITIONS = { "right", "left", "bottom", "top", "vsplit", "split", "float" }
+
+local POSITION_ALIASES = {
+  vertical = "vsplit",
+  horizontal = "split",
+}
+
+---@param pos? string
+---@return string
+local function normalize_position(pos)
+  local p = pos or config.options.ui.position or "right"
+  return POSITION_ALIASES[p] or p
+end
+
 ---Open the side-chat window layout.
----@param opts? { focus?: "input"|"transcript" }
+---@param opts? { focus?: "input"|"transcript", position?: string }
 function M.open(opts)
   opts = opts or {}
   M._capture_origin()
   M._ensure_buffers()
 
+  local pos = normalize_position(opts.position)
+
   if M.is_open() then
-    local target = opts.focus == "transcript" and M._ui.transcript_win or M._ui.input_win
-    vim.api.nvim_set_current_win(target)
-    M.update_winbar()
-    return
+    if opts.position and M._ui.position ~= pos then
+      M.close()
+    else
+      local target = opts.focus == "transcript" and M._ui.transcript_win or M._ui.input_win
+      vim.api.nvim_set_current_win(target)
+      M.update_winbar()
+      return
+    end
   end
 
   local w, h = config.get_dimensions()
-  local pos = config.options.ui.position or "right"
   local input_h = config.options.ui.input_height or 6
+  M._ui.position = pos
+  M._ui.layout_gen = (M._ui.layout_gen or 0) + 1
+  local open_gen = M._ui.layout_gen
 
   if pos == "float" then
     local total_h = math.max(16, math.floor(vim.o.lines * 0.78))
@@ -733,15 +758,20 @@ function M.open(opts)
       border = config.options.ui.border or "rounded",
       style = "minimal",
     })
-  elseif pos == "bottom" then
-    vim.cmd(string.format("botright %dsplit", h))
+  elseif pos == "bottom" or pos == "top" or pos == "split" then
+    local split_cmd = pos == "top" and ("topleft " .. h .. "split")
+      or (pos == "split" and ("rightbelow " .. h .. "split") or ("botright " .. h .. "split"))
+    vim.cmd(split_cmd)
     M._ui.transcript_win = vim.api.nvim_get_current_win()
     vim.api.nvim_win_set_buf(M._ui.transcript_win, M._ui.transcript_buf)
     vim.cmd(string.format("rightbelow %dvsplit", math.max(32, math.floor(vim.o.columns * 0.35))))
     M._ui.input_win = vim.api.nvim_get_current_win()
     vim.api.nvim_win_set_buf(M._ui.input_win, M._ui.input_buf)
+    vim.wo[M._ui.transcript_win].winfixheight = true
+    vim.wo[M._ui.input_win].winfixheight = true
   else
-    local split_cmd = pos == "left" and ("topleft " .. w .. "vsplit") or ("botright " .. w .. "vsplit")
+    local split_cmd = pos == "left" and ("topleft " .. w .. "vsplit")
+      or (pos == "vsplit" and ("rightbelow " .. w .. "vsplit") or ("botright " .. w .. "vsplit"))
     vim.cmd(split_cmd)
     M._ui.transcript_win = vim.api.nvim_get_current_win()
     vim.api.nvim_win_set_buf(M._ui.transcript_win, M._ui.transcript_buf)
@@ -751,6 +781,7 @@ function M.open(opts)
     vim.api.nvim_win_set_buf(M._ui.input_win, M._ui.input_buf)
     vim.wo[M._ui.input_win].winfixheight = true
     vim.wo[M._ui.transcript_win].winfixwidth = true
+    vim.wo[M._ui.input_win].winfixwidth = true
   end
 
   for _, win in ipairs({ M._ui.transcript_win, M._ui.input_win }) do
@@ -774,7 +805,9 @@ function M.open(opts)
       local closed = tonumber(ev.match)
       if closed == M._ui.transcript_win or closed == M._ui.input_win then
         vim.schedule(function()
-          M.close()
+          if M._ui.layout_gen == open_gen then
+            M.close()
+          end
         end)
       end
     end,
@@ -802,20 +835,30 @@ function M.open(opts)
 end
 
 function M.close()
+  M._ui.layout_gen = (M._ui.layout_gen or 0) + 1
+  local wins = {}
   for _, key in ipairs({ "input_win", "transcript_win" }) do
     local win = M._ui[key]
+    M._ui[key] = nil
     if win and vim.api.nvim_win_is_valid(win) then
+      table.insert(wins, win)
+    end
+  end
+  M._ui.position = nil
+  for _, win in ipairs(wins) do
+    if vim.api.nvim_win_is_valid(win) then
       pcall(vim.api.nvim_win_close, win, true)
     end
-    M._ui[key] = nil
   end
 end
 
-function M.toggle()
-  if M.is_open() then
+---@param opts? { focus?: "input"|"transcript", position?: string }
+function M.toggle(opts)
+  opts = opts or {}
+  if M.is_open() and (not opts.position or M._ui.position == normalize_position(opts.position)) then
     M.close()
   else
-    M.open()
+    M.open(opts)
   end
 end
 
@@ -891,6 +934,17 @@ function M._handle_slash_command(raw_text)
   elseif cmd == "continue" then
     require("antigravity").continue_session()
     return true
+  elseif cmd == "layout" then
+    if arg ~= "" then
+      M.open({ position = arg })
+    else
+      vim.ui.select(M.POSITIONS, { prompt = "Select Antigravity Chat Layout:" }, function(choice)
+        if choice then
+          M.open({ position = choice })
+        end
+      end)
+    end
+    return true
   elseif cmd == "new" then
     M.new_chat()
     return true
@@ -912,6 +966,7 @@ function M._handle_slash_command(raw_text)
       "- `/diff [path]` — Open side-by-side baseline diff",
       "- `/sessions [id]` — Browse saved sessions or resume by ID",
       "- `/continue` — Continue the most recent session",
+      "- `/layout [pos]` — Switch layout (`right`, `left`, `bottom`, `top`, `vsplit`, `split`, `float`)",
       "- `/new` — Start a new session",
       "- `/clear` — Clear transcript buffer",
       "- `/cancel` — Cancel current generation (`<C-c>`)",

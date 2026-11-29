@@ -21,7 +21,8 @@ code change tracking for both open buffers and files opened later.
 2. COMMANDS                                             *antigravity-commands*
 
 :Antigravity [prompt]       Toggle side-chat or send [prompt].
-:AntigravityToggle          Toggle side-chat window.
+:AntigravityToggle [layout]  Toggle chat window (optional layout).
+:AntigravityOpen [layout]   Open or switch chat layout (vsplit/split/right/left/bottom/top/float).
 :AntigravityAsk [prompt]    Ask about buffer or visual range.
 :AntigravityInline [prompt] Request an edit to the selected range/file.
 :AntigravityFix             Send current buffer LSP diagnostics to fix.
