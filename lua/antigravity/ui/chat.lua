@@ -832,10 +832,16 @@ function M.open(opts)
       M.update_winbar()
     end)
   end
+
+  -- Show diff signs / line highlights in code buffers while the chat is open
+  tracker.set_highlights_active(true)
 end
 
 function M.close()
   M._ui.layout_gen = (M._ui.layout_gen or 0) + 1
+  -- Clear diff signs / line highlights from code buffers so manual coding
+  -- is undisturbed while the chat is closed.
+  tracker.set_highlights_active(false)
   local wins = {}
   for _, key in ipairs({ "input_win", "transcript_win" }) do
     local win = M._ui[key]
