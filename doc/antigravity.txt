@@ -55,6 +55,12 @@ either via `fs/write_text_file` or agent tools. Before edits occur,
 baselines are captured so open buffers auto-reload with diff signs (`+`/`~`/`-`)
 and unopened files show their diff markers as soon as you open them.
 
+The diff signs and line highlights are only rendered while the Antigravity
+chat window is open in the current Neovim instance; closing the chat
+clears them from all buffers so manual coding is visually undisturbed.
+The tracked change data itself (`:AntigravityChanges`, statusline count,
+revert) is unaffected by this.
+
 ==============================================================================
 5. CONFIGURATION                                          *antigravity-config*
 

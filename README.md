@@ -167,12 +167,15 @@ return {
       -- Automatically reload unmodified open buffers when changed externally.
       auto_reload = true,
       -- Show extmark gutter signs (+, ~, -) and line highlights for changed lines.
+      -- Only rendered while the Antigravity chat window is open; closing it
+      -- clears the marks so manual coding stays clean.
       signs = true,
       -- Show deleted lines from Antigravity edits as virtual lines above/at the hunk.
       virtual_deleted_lines = true,
       -- Attach diff tracking automatically when a file modified while closed is opened later.
       track_new_files = true,
       -- Fall back to `git show HEAD:<path>` if a file modified after session start has no in-memory snapshot.
+     -- Only applies once a session is open AND the agent has written files; your own uncommitted edits are never tracked.
       git_baseline = true,
     },
 
@@ -252,10 +255,10 @@ require("lualine").setup({
 |---|---|---|---|
 | `tracker.enabled` | `boolean` | `true` | Enable tracking changes across open and newly-opened files. |
 | `tracker.auto_reload` | `boolean` | `true` | Auto-reload unmodified open buffers (`checktime`) after agent edits. |
-| `tracker.signs` | `boolean` | `true` | Render `+`/`~`/`-` gutter signs and line highlights in tracked buffers. |
+| `tracker.signs` | `boolean` | `true` | Render `+`/`~`/`-` gutter signs and line highlights in tracked buffers (only while the Antigravity chat window is open; closing it clears them). |
 | `tracker.virtual_deleted_lines` | `boolean` | `true` | Display removed lines as virtual lines via extmarks. |
 | `tracker.track_new_files` | `boolean` | `true` | Attach diff tracking when files modified earlier are opened later (`BufReadPost`/`BufEnter`). |
-| `tracker.git_baseline` | `boolean` | `true` | Fall back to `git show HEAD:<relpath>` if a file modified after session start wasn't snapshotted. |
+| `tracker.git_baseline` | `boolean` | `true` | Fall back to `git show HEAD:<relpath>` when an agent-written file (session active + agent wrote files) is opened later without a snapshot. |
 
 ### `keymaps` Options
 

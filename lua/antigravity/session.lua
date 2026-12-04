@@ -189,7 +189,7 @@ local function track_tool_call_files(update, is_completed)
   if type(update.locations) == "table" then
     for _, loc in ipairs(update.locations) do
       if type(loc) == "table" and type(loc.path) == "string" and loc.path ~= "" then
-        tracker.observe_agent_path(loc.path, { is_completed = is_completed })
+        tracker.observe_agent_path(loc.path, { is_completed = is_completed, kind = update.kind })
       end
     end
   end
@@ -210,7 +210,7 @@ local function track_tool_call_files(update, is_completed)
     local raw = update.rawInput
     local candidate = raw.path or raw.file_path or raw.filePath or raw.targetFile or raw.TargetFile
     if type(candidate) == "string" and candidate ~= "" then
-      tracker.observe_agent_path(candidate, { is_completed = is_completed })
+      tracker.observe_agent_path(candidate, { is_completed = is_completed, kind = update.kind })
     end
   end
 end
@@ -531,6 +531,7 @@ function M._create_session_internal(cb)
 
     M.state.session_id = res.sessionId
     M.state.tool_calls = {}
+    tracker.mark_session_active()
     M._ingest_session_metadata(res)
 
     local apply_defaults = function()
@@ -824,6 +825,7 @@ function M.resume_session(session_id, cb)
     M._emit("session_loading", { session_id = session_id })
     local function finish_load(res)
       M.state.session_id = session_id
+      tracker.mark_session_active()
       M._ingest_session_metadata(res or {})
       M._emit("session_reset", M.state)
       M._emit("state_changed", M.state)

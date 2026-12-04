@@ -70,6 +70,41 @@ function M.run()
     assert_true(cmds.AntigravityContinue ~= nil, ":AntigravityContinue command missing")
   end)
 
+  test("User's own edits are NOT tracked when no session was ever opened", function()
+    if vim.fn.executable("git") ~= 1 then
+      print("  (skipped: git not available)")
+      return
+    end
+    assert_true(tracker._session_active == false, "no session opened yet at this point in the suite")
+    local gitdir = tmpdir .. "/no_session_repo"
+    vim.fn.mkdir(gitdir, "p")
+    local f = gitdir .. "/own_edit.lua"
+    tracker.write_disk(f, "local v = 1\n")
+    local sh = function(args)
+      vim.system(args, { text = true }):wait()
+    end
+    sh({ "git", "-C", gitdir, "init", "-q" })
+    sh({ "git", "-C", gitdir, "config", "user.email", "t@example.com" })
+    sh({ "git", "-C", gitdir, "config", "user.name", "T" })
+    sh({ "git", "-C", gitdir, "add", "own_edit.lua" })
+    sh({ "git", "-C", gitdir, "commit", "-qm", "init" })
+
+    -- User edits the file in their own shell; Antigravity never ran.
+    tracker.write_disk(f, "local v = 2 -- my own edit\n")
+
+    vim.cmd("edit " .. vim.fn.fnameescape(f))
+    local norm = tracker.normalize_path(f)
+    assert_true(tracker.files[norm] == nil, "own edit not tracked with no session")
+    local found = false
+    for _, c in ipairs(tracker.get_changes(false)) do
+      if c.path == norm then
+        found = true
+      end
+    end
+    assert_true(not found, "own edit absent from changes")
+    vim.cmd("silent! bdelete!")
+  end)
+
   test("ACP handshake, session creation, and model/mode switching", function()
     local done = false
     local conn_err = nil
@@ -228,6 +263,164 @@ function M.run()
     tracker.accept(open_file)
     local after_accept = vim.api.nvim_buf_get_extmarks(open_buf, ns, 0, -1, {})
     assert_eq(#after_accept, 0, "accept cleared extmarks")
+  end)
+
+  test("User's unsaved edits are NOT attributed to the agent after an agent write", function()
+    local open2 = tmpdir .. "/open_file2.lua"
+    local closed2 = tmpdir .. "/opened_later2.lua"
+    tracker.write_disk(open2, "local v = 1\n")
+    tracker.write_disk(closed2, "local x = 1\n")
+
+    vim.cmd("edit " .. vim.fn.fnameescape(open2))
+    local open2_buf = vim.api.nvim_get_current_buf()
+    -- User's UNSAVED edit:
+    vim.api.nvim_buf_set_lines(open2_buf, 0, -1, false, { "local v = 42" })
+    assert_true(vim.bo[open2_buf].modified, "open buffer has unsaved modification")
+
+    chat.open()
+    chat.send("EDIT_FILES:" .. open2 .. "|" .. closed2)
+    wait_until(function()
+      return not session.state.streaming and chat._ui.active_turn == nil
+    end, 5000, "EDIT_FILES2 turn completion")
+
+    -- The agent read the unsaved buffer, not stale disk
+    local tlines = table.concat(vim.api.nvim_buf_get_lines(chat._ui.transcript_buf, 0, -1, false), "\n")
+    assert_true(tlines:find("read buffer had: local v = 42", 1, true) ~= nil, "agent read unsaved buffer text")
+
+    local norm = tracker.normalize_path(open2)
+    local e = tracker.files[norm]
+    assert_true(e ~= nil, "open file tracked")
+    assert_eq(e.baseline, "local v = 42\n", "baseline is the user's pre-turn buffer state")
+    assert_eq(e.status, "modified", "file still shows the agent's change")
+    assert_eq(e.added, 1, "only the agent's line is an addition (user's line is not)")
+    assert_eq(e.removed, 0, "no lines attributed as removed")
+    for _, h in ipairs(e.hunks) do
+      for _, l in ipairs(h.new_lines) do
+        assert_true(l ~= "local v = 42", "user's unsaved line must not appear as an agent addition")
+      end
+    end
+    assert_eq(vim.bo[open2_buf].modified, false, "buffer cleanly synced (no stale modified flag)")
+    local open2_lines = vim.api.nvim_buf_get_lines(open2_buf, 0, -1, false)
+    assert_eq(open2_lines[1], "local v = 42", "user's line preserved in buffer")
+    assert_eq(open2_lines[2], "-- added by antigravity", "agent's line present in buffer")
+
+    -- Closed file still tracked correctly via its disk baseline
+    local ce = tracker.files[tracker.normalize_path(closed2)]
+    assert_true(ce ~= nil, "closed file tracked")
+    assert_eq(ce.baseline, "local x = 1\n", "closed file baseline is pre-agent disk text")
+    assert_eq(ce.status, "modified", "closed file marked modified")
+    assert_eq(ce.added, 1, "closed file added line count")
+    chat.close()
+  end)
+
+  test("Read-only agent turn creates no tracked changes for unsaved user edits", function()
+    local f = tmpdir .. "/read_only_file.lua"
+    tracker.write_disk(f, "local v = 1\n")
+    vim.cmd("edit " .. vim.fn.fnameescape(f))
+    local bufnr = vim.api.nvim_get_current_buf()
+    tracker.begin_turn()
+    -- User's own unsaved edits during the turn:
+    vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, { "local v = 2" })
+    assert_true(vim.bo[bufnr].modified, "unsaved user edit present")
+    -- Agent only READ the file (tool_call in_progress, then completed):
+    tracker.observe_agent_path(f, { kind = "read" })
+    tracker.observe_agent_path(f, { kind = "read", is_completed = true })
+    tracker.end_turn()
+    local norm = tracker.normalize_path(f)
+    local found = false
+    for _, c in ipairs(tracker.get_changes(false)) do
+      if c.path == norm then
+        found = true
+      end
+    end
+    assert_true(not found, "read-only turn did not create a tracked change")
+    assert_true(tracker.files[norm] == nil or tracker.files[norm].status == "unchanged",
+      "no modification recorded for a read-only tool call")
+    vim.cmd("silent! bdelete!")
+  end)
+
+  test("User's own :w during a turn is NOT attributed to the agent", function()
+    local f = tmpdir .. "/midturn_file.lua"
+    tracker.write_disk(f, "local v = 1\n")
+    vim.cmd("edit " .. vim.fn.fnameescape(f))
+    local bufnr = vim.api.nvim_get_current_buf()
+
+    tracker.begin_turn()
+    -- User edits and SAVES the file while the agent turn is in flight:
+    vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, { "local v = 2" })
+    assert_true(vim.bo[bufnr].modified, "modified before user save")
+    vim.api.nvim_buf_call(bufnr, function()
+      vim.cmd("silent! write")
+    end)
+    assert_true(not vim.bo[bufnr].modified, "user save completed")
+    assert_eq(tracker.read_disk(f), "local v = 2\n", "disk holds the user's save")
+
+    -- The agent then reports an edit tool call for the same path:
+    tracker.observe_agent_path(f, { kind = "edit" })
+    tracker.end_turn()
+
+    local norm = tracker.normalize_path(f)
+    local found = false
+    for _, c in ipairs(tracker.get_changes(false)) do
+      if c.path == norm then
+        found = true
+      end
+    end
+    assert_true(not found, "user's mid-turn save not attributed to the agent")
+    vim.cmd("silent! bdelete!")
+  end)
+
+  test("Diff signs/highlights only render while the Antigravity chat is open", function()
+    local f3 = tmpdir .. "/gate_open.lua"
+    local g3 = tmpdir .. "/gate_closed.lua"
+    tracker.write_disk(f3, "local a = 1\n")
+    tracker.write_disk(g3, "local b = 1\n")
+
+    vim.cmd("edit " .. vim.fn.fnameescape(f3))
+    local buf3 = vim.api.nvim_get_current_buf()
+    local ns = vim.api.nvim_get_namespaces()["antigravity_tracker"]
+
+    -- While the chat is open, marks are rendered
+    chat.open()
+    assert_true(tracker._highlights_active, "highlights active while chat is open")
+    chat.send("EDIT_FILES:" .. f3 .. "|" .. g3)
+    wait_until(function()
+      return not session.state.streaming and chat._ui.active_turn == nil
+    end, 5000, "gate turn completion")
+    local marks_open = #vim.api.nvim_buf_get_extmarks(buf3, ns, 0, -1, {})
+    assert_true(marks_open > 0, "marks rendered while chat is open")
+
+    local function my_changes()
+      local n = 0
+      for _, c in ipairs(tracker.get_changes(false)) do
+        if c.path == tracker.normalize_path(f3) or c.path == tracker.normalize_path(g3) then
+          n = n + 1
+        end
+      end
+      return n
+    end
+
+    -- Closing the chat clears the marks (data is still tracked)
+    chat.close()
+    assert_true(not tracker._highlights_active, "highlights inactive after chat close")
+    assert_eq(#vim.api.nvim_buf_get_extmarks(buf3, ns, 0, -1, {}), 0, "marks cleared when chat closes")
+    assert_eq(my_changes(), 2, "both files still tracked while chat is closed")
+
+    -- An agent write while the chat is closed still does not draw marks
+    session.send_prompt({ { type = "text", text = "EDIT_FILES:" .. f3 .. "|" .. g3 } }, function(err)
+      assert_eq(err, nil, "closed-chat turn error")
+    end)
+    wait_until(function() return not session.state.streaming end, 5000, "closed-chat turn completion")
+    assert_eq(#vim.api.nvim_buf_get_extmarks(buf3, ns, 0, -1, {}), 0, "no marks after agent write while chat closed")
+    assert_eq(my_changes(), 2, "changes still tracked after closed-chat write")
+
+    -- Reopening the chat restores the marks
+    chat.open()
+    assert_true(tracker._highlights_active, "highlights active again on reopen")
+    local marks_reopen = #vim.api.nvim_buf_get_extmarks(buf3, ns, 0, -1, {})
+    assert_true(marks_reopen > 0, "marks restored when chat reopens")
+    chat.close()
+    assert_eq(#vim.api.nvim_buf_get_extmarks(buf3, ns, 0, -1, {}), 0, "marks cleared again on close")
   end)
 
   test("Session list, resume replay, and continue work over ACP", function()
