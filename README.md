@@ -22,88 +22,28 @@ which agy && agy --help
 
 ## 2. Installation & `lazy.nvim` Setup
 
-### Automatic Install Script
-
-Run this script to clone `antigravity.nvim` directly into your Neovim config folder (`$XDG_CONFIG_HOME`, defaulting to `~/.config/nvim/plugins/antigravity.nvim`):
-
-```bash
-PLUGIN_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/${NVIM_APPNAME:-nvim}/plugins/antigravity.nvim"
-mkdir -p "$(dirname "$PLUGIN_DIR")"
-if [ -d "$PLUGIN_DIR/.git" ]; then
-  git -C "$PLUGIN_DIR" pull --ff-only
-else
-  git clone https://github.com/dungxibo123/antigravity_lua "$PLUGIN_DIR"
-fi
-```
-
-### Minimal `lazy.nvim` Configuration
-
-Create `~/.config/nvim/lua/plugins/antigravity.lua` with the minimal spec to enable the plugin:
-
 ```lua
 return {
-  dir = vim.fn.stdpath("config") .. "/plugins/antigravity.nvim",
-  name = "antigravity.nvim",
-  opts = {},
-}
-```
-
-### Recommended Lazy-Loaded Setup
-
-Load on keymaps or commands while still enabling change tracking as soon as you interact with Antigravity:
-
-```lua
-return {
-  dir = vim.fn.stdpath("config") .. "/plugins/antigravity.nvim",
-  name = "antigravity.nvim",
-  cmd = {
-    "Antigravity",
-    "AntigravityToggle",
-    "AntigravityOpen",
-    "AntigravityClose",
-    "AntigravityAsk",
-    "AntigravityInline",
-    "AntigravityFix",
-    "AntigravityModel",
-    "AntigravityMode",
-    "AntigravityChanges",
-    "AntigravityDiff",
-    "AntigravityAccept",
-    "AntigravityRevert",
-    "AntigravitySessions",
-    "AntigravityContinue",
-    "AntigravityNew",
-    "AntigravityCancel",
-    "AntigravityLogin",
-  },
-  keys = {
-    { "<leader>aa", "<cmd>AntigravityToggle<cr>", desc = "Antigravity: Toggle side chat" },
-    { "<leader>ak", "<cmd>AntigravityAsk<cr>", mode = { "n", "v" }, desc = "Antigravity: Ask" },
-    { "<leader>ai", "<cmd>AntigravityInline<cr>", mode = { "n", "v" }, desc = "Antigravity: Inline edit" },
-    { "<leader>af", "<cmd>AntigravityFix<cr>", desc = "Antigravity: Fix LSP diagnostics" },
-    { "<leader>am", "<cmd>AntigravityModel<cr>", desc = "Antigravity: Select model" },
-    { "<leader>aM", "<cmd>AntigravityMode<cr>", desc = "Antigravity: Select mode" },
-    { "<leader>ac", "<cmd>AntigravityChanges<cr>", desc = "Antigravity: View tracked changes" },
-    { "<leader>ad", "<cmd>AntigravityDiff<cr>", desc = "Antigravity: Diff vs baseline" },
-    { "<leader>as", "<cmd>AntigravitySessions<cr>", desc = "Antigravity: Browse sessions" },
-  },
-  opts = {
-    ui = {
-      position = "right",
-      width = 0.38,
+  {
+    "dungxibo123/antigravity_lua",
+    opt: {
+      -- Command used to spawn the Antigravity ACP stdio server.
+      cmd = { "agy", "acp" },
+  
+      -- Path/name of the agy binary for auxiliary commands (`agy models`, `agy acp --login`).
+      agy_cmd = "agy",
     },
-  },
+    
+  }
 }
 ```
-
 > **Note on `<leader>`**: `antigravity.nvim` does not override `vim.g.mapleader`. Neovim's built-in default `<leader>` is `\`, while many configs set `vim.g.mapleader = " "` (Space).
 
 ### Full Configuration Template (All Options with Defaults)
 
 ```lua
 return {
-  dir = vim.fn.stdpath("config") .. "/plugins/antigravity.nvim",
-  name = "antigravity.nvim",
+  "dungxibo123/antigravity_lua",
   event = "VeryLazy",
   opts = {
     -- Command used to spawn the Antigravity ACP stdio server.
