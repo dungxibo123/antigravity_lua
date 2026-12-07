@@ -29,6 +29,38 @@ M.files = {}
 ---@type integer
 M.session_start_time = os.time()
 
+---True once a real ACP session has actually been opened in this Neovim instance.
+---@type boolean
+M._session_active = false
+
+---True once the agent has performed a write/execute during this Neovim instance.
+---Gates the git-baseline heuristic so the user's own uncommitted work is never
+---attributed to Antigravity when the agent never wrote anything.
+---@type boolean
+M._agent_writes_seen = false
+
+---True if the current turn has run a write/execute-kind tool call.
+---@type boolean
+M._turn_had_write_tool = false
+
+---True while an agent turn is in flight (begin_turn..end_turn).
+---@type boolean
+M._turn_active = false
+
+---True while diff signs / line highlights should be visible in code buffers.
+---Only active while the Antigravity chat window is open in this Neovim
+---instance, so manual coding is never visually disturbed when it is closed.
+---The tracked change data itself is unaffected by this flag.
+---@type boolean
+M._highlights_active = false
+
+---Paths the USER saved (`:w`) during the current turn; never attributed to the agent.
+---@type table<string, boolean>
+M._user_written_in_turn = {}
+
+---ACP tool-call kinds that may modify files on disk.
+local WRITE_TOOL_KINDS = { edit = true, write = true, execute = true, multi_edit = true }
+
 ---@type table<string, { text: string, mtime: integer }>
 M._pre_turn_snapshots = {}
 
@@ -240,25 +272,23 @@ function M.capture_baseline(path, explicit_before)
   if baseline ~= nil then
     existed = true
   else
-    -- Prefer pre-turn snapshot, then open buffer, then disk
-    local snap = M._pre_turn_snapshots[norm]
-    if snap then
-      baseline = snap.text
+    -- The open buffer's current text is the true pre-agent state: the agent
+    -- reads through fs/read_text_file, which serves the buffer (unsaved edits
+    -- included), so any write it makes is based on exactly this content.
+    -- The disk (and any pre-turn snapshot) may be stale behind the user's
+    -- unsaved edits.
+    local bufnr = M.find_open_buffer(norm)
+    if bufnr then
+      baseline = M.get_buffer_text(bufnr)
       existed = true
     else
-      local bufnr = M.find_open_buffer(norm)
-      if bufnr then
-        baseline = M.get_buffer_text(bufnr)
+      local disk = M.read_disk(norm)
+      if disk ~= nil then
+        baseline = disk
         existed = true
       else
-        local disk = M.read_disk(norm)
-        if disk ~= nil then
-          baseline = disk
-          existed = true
-        else
-          baseline = ""
-          existed = false
-        end
+        baseline = ""
+        existed = false
       end
     end
   end
@@ -289,6 +319,11 @@ function M.render_buffer_marks(bufnr, entry)
   vim.api.nvim_buf_clear_namespace(bufnr, NS, 0, -1)
 
   if not config.options.tracker.enabled or not config.options.tracker.signs then
+    return
+  end
+  -- Show line highlights / signs only while an Antigravity session/chat is
+  -- open in this Neovim instance.
+  if not M._highlights_active then
     return
   end
   if not entry or entry.accepted or entry.status == "unchanged" then
@@ -415,6 +450,8 @@ end
 ---@return boolean ok, string? err
 function M.apply_agent_write(path, content)
   local norm = M.normalize_path(path)
+  M._agent_writes_seen = true
+  M._turn_had_write_tool = true
   M.capture_baseline(norm)
 
   local ok, err = M.write_disk(norm, content)
@@ -442,6 +479,11 @@ function M.apply_agent_write(path, content)
     vim.bo[bufnr].modifiable = was_modifiable
     if not vim.bo[bufnr].modified then
       pcall(vim.cmd, "silent! checktime " .. bufnr)
+    elseif M.get_buffer_text(bufnr) == content then
+      -- Buffer now matches disk exactly: just clear the modified flag.
+      -- Running `:edit!` here would wipe the buffer's undo history and
+      -- flash the window for no reason.
+      vim.bo[bufnr].modified = false
     else
       -- Keep buffer synced cleanly with disk
       pcall(vim.api.nvim_buf_call, bufnr, function()
@@ -461,7 +503,7 @@ end
 
 ---Record a file path observed in an ACP `tool_call` or `tool_call_update` event.
 ---@param path string
----@param opts? { old_text?: string, new_text?: string, is_completed?: boolean }
+---@param opts? { old_text?: string, new_text?: string, is_completed?: boolean, kind?: string }
 function M.observe_agent_path(path, opts)
   if not config.options.tracker.enabled or not path or path == "" then
     return
@@ -472,18 +514,33 @@ function M.observe_agent_path(path, opts)
     return
   end
 
+  local is_write_tool = WRITE_TOOL_KINDS[opts.kind] == true
+  if is_write_tool then
+    M._agent_writes_seen = true
+    M._turn_had_write_tool = true
+  end
+
   if not M.files[norm] or not M.files[norm].baseline_known then
     M.capture_baseline(norm, opts.old_text)
   end
 
-  if opts.is_completed or opts.new_text ~= nil then
+  if is_write_tool then
+    -- Only tool calls that can modify files mark a path as agent-touched.
+    -- Read/search/etc. tool calls must NOT create tracked changes.
+    M.files[norm].touched_by_agent = true
+    if opts.is_completed or opts.new_text ~= nil then
+      M.refresh_file(norm, {
+        reload_buffer = true,
+        current_text = opts.new_text,
+      })
+    end
+  elseif opts.new_text ~= nil then
+    -- An explicit diff payload is a modification report even without a kind
+    M.files[norm].touched_by_agent = true
     M.refresh_file(norm, {
       reload_buffer = true,
       current_text = opts.new_text,
     })
-  else
-    -- Mark as watched so end_turn() will check it even if no final diff payload arrives
-    M.files[norm].touched_by_agent = true
   end
 end
 
@@ -492,6 +549,9 @@ function M.begin_turn()
   if not config.options.tracker.enabled then
     return
   end
+  M._turn_active = true
+  M._turn_had_write_tool = false
+  M._user_written_in_turn = {}
   M._pre_turn_snapshots = {}
   for _, bufnr in ipairs(vim.api.nvim_list_bufs()) do
     if vim.api.nvim_buf_is_loaded(bufnr) and vim.bo[bufnr].buftype == "" then
@@ -515,24 +575,34 @@ function M.end_turn()
     return
   end
 
-  -- Check open buffers that changed on disk during the turn
-  for norm, snap in pairs(M._pre_turn_snapshots) do
-    local disk = M.read_disk(norm)
-    if disk ~= nil and disk ~= snap.text then
-      M.capture_baseline(norm, snap.text)
-      M.refresh_file(norm, { reload_buffer = true, current_text = disk })
-    elseif disk == nil and snap.text ~= "" then
-      M.capture_baseline(norm, snap.text)
-      M.refresh_file(norm, { reload_buffer = false })
+  -- Only attribute disk changes to the agent when the agent actually wrote
+  -- something this turn. A read-only turn must not turn the user's own
+  -- mid-turn saves into "Antigravity changes", and paths the user saved
+  -- (`:w`) are never the agent's doing.
+  if M._turn_had_write_tool then
+    for norm, snap in pairs(M._pre_turn_snapshots) do
+      if not M._user_written_in_turn[norm] then
+        local disk = M.read_disk(norm)
+        if disk ~= nil and disk ~= snap.text then
+          M.capture_baseline(norm, snap.text)
+          M.refresh_file(norm, { reload_buffer = true, current_text = disk })
+        elseif disk == nil and snap.text ~= "" then
+          M.capture_baseline(norm, snap.text)
+          M.refresh_file(norm, { reload_buffer = false })
+        end
+      end
     end
   end
 
-  -- Refresh all files touched by tool calls (including unopened ones!)
+  -- Refresh all files touched by the agent's write tool calls (including unopened ones)
   for norm, entry in pairs(M.files) do
     if entry.touched_by_agent then
       M.refresh_file(norm, { reload_buffer = true })
     end
   end
+
+  M._turn_active = false
+  M._turn_had_write_tool = false
 end
 
 ---Handle a file being opened or entered in Neovim (`BufReadPost` / `BufEnter`).
@@ -562,10 +632,15 @@ function M.on_buffer_open(bufnr)
     return
   end
 
-  -- If the file was modified on disk after this Antigravity session started,
-  -- try recovering a git baseline so even shell-edited files get tracked when opened!
+  -- Heuristic: if a real session was opened AND the agent has written files
+  -- in this instance, a file modified on disk after the session started may
+  -- be an agent edit made while this buffer was closed — recover a git
+  -- baseline so it gets diff signs when opened. Never fires for the user's
+  -- own uncommitted work when no session was opened or the agent never wrote.
   local stat = uv.fs_stat(norm)
-  if stat and stat.mtime and stat.mtime.sec >= M.session_start_time then
+  if M._session_active
+    and M._agent_writes_seen
+    and stat and stat.mtime and stat.mtime.sec >= M.session_start_time then
     local git_base = try_git_baseline(norm)
     if git_base ~= nil then
       local current = M.get_buffer_text(bufnr)
@@ -714,6 +789,35 @@ function M.jump_hunk(direction)
   end
 end
 
+---Called once a real ACP session has been opened (`session/new` or `session/load`).
+function M.mark_session_active()
+  M._session_active = true
+  M.session_start_time = os.time()
+end
+
+---Toggle visibility of diff signs / line highlights in code buffers.
+---Called by the chat UI when its window opens/closes. When turning off,
+---all tracked buffers are cleared; when turning on, marks are re-rendered
+---for every tracked file that has an open buffer.
+---@param active boolean
+function M.set_highlights_active(active)
+  active = active and true or false
+  if active == M._highlights_active then
+    return
+  end
+  M._highlights_active = active
+  for norm, entry in pairs(M.files) do
+    local bufnr = M.find_open_buffer(norm)
+    if bufnr then
+      if active then
+        M.render_buffer_marks(bufnr, entry)
+      else
+        vim.api.nvim_buf_clear_namespace(bufnr, NS, 0, -1)
+      end
+    end
+  end
+end
+
 ---Set up autocmds for tracking open and newly opened files.
 function M.setup()
   if M._initialized then
@@ -726,6 +830,21 @@ function M.setup()
     group = AUGROUP,
     callback = function(ev)
       M.on_buffer_open(ev.buf)
+    end,
+  })
+
+  -- Record files the USER saves while an agent turn is in flight so end_turn
+  -- does not attribute them to the agent. (Agent writes go through
+  -- write_disk and never fire BufWritePost.)
+  vim.api.nvim_create_autocmd("BufWritePost", {
+    group = AUGROUP,
+    callback = function(ev)
+      if M._turn_active then
+        local norm = M.normalize_path(ev.name)
+        if norm ~= "" then
+          M._user_written_in_turn[norm] = true
+        end
+      end
     end,
   })
 end
